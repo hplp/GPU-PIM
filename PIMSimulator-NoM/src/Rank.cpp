@@ -226,7 +226,10 @@ void Rank::updateState(BusPacket* packet)
     {
         for (int bank = 0; bank < config.NUM_BANKS; bank++)
         {
-            updateBank(packet->busPacketType, bank, packet->row, true,
+            // Only target banks on the same side of the BG pairing, not every bank
+            updateBank(packet->busPacketType, bank, packet->row,
+                       config.addrMapping.bankgroupParity(bank) ==
+                           config.addrMapping.bankgroupParity(packet->bank),
                        config.addrMapping.bankgroupParity(bank) ==
                            config.addrMapping.bankgroupParity(packet->bank));
         }
