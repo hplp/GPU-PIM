@@ -420,7 +420,7 @@ bool CommandQueue::isIssuable(BusPacket* busPacket)
             break;
         case ACTIVATE:
 
-            // Also allow bank 4 since it is the first bank in BG1 and is needed for the BG pairing
+            // allow bank 4 for BG pairing
             static const unsigned banks_per_bg = num_banks_ / getConfigParam(UINT, "NUM_BANK_GROUPS");
             if ((*ranks)[busPacket->rank]->mode_ != dramMode::SB && busPacket->bank >= 2 &&
                 busPacket->bank != banks_per_bg)

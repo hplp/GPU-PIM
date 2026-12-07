@@ -477,7 +477,7 @@ void PIMRank::doPIM(BusPacket* packet)
     packet->row = masked2accessibleRA(packet->row);
     do
     {
-        // Clear the old command first so a leftover loop count does not repeat commands
+        // reset so old loop count isn't reused
         cCmd = PIMCmd();
         cCmd.fromInt(crf.data[pimPC_]);
         if (DEBUG_CMD_TRACE)

@@ -126,12 +126,11 @@ void PIMKernel::changePIMMode(dramMode curMode, dramMode nextMode, int active_ch
     if (curMode == dramMode::SB && nextMode == dramMode::HAB)
     {
         addTransactionAll(true, 0, 0, pim_abmr_ra_, 0x1f, "START_SB_TO_HAB_", &null_bst_, false, 1, active_channels);
-        // Send ABMR to BG1 instead of bank 1 to match the BG pairing
+        // use BG1 for BG pairing
         addTransactionAll(true, 1, 0, pim_abmr_ra_, 0x1f, &null_bst_, false, 1, active_channels);
         if (num_banks_ >= 2)
         {
             addTransactionAll(true, 2, 0, pim_abmr_ra_, 0x1f, &null_bst_, false, 1, active_channels);
-            // Send ABMR to BG3 to match the BG pairing
             addTransactionAll(true, 3, 0, pim_abmr_ra_, 0x1f, "END_SB_TO_HAB_", &null_bst_, false, 1, active_channels);
         }
     }
@@ -140,7 +139,6 @@ void PIMKernel::changePIMMode(dramMode curMode, dramMode nextMode, int active_ch
         if (nextMode == dramMode::SB)
         {
             addTransactionAll(true, 0, 0, pim_sbmr_ra_, 0x1f, "START_HAB_TO_SB", &null_bst_, false, 1, active_channels);
-            // Send SBMR to BG1 to match the ABMR change
             addTransactionAll(true, 1, 0, pim_sbmr_ra_, 0x1f, "END_HAB_TO_SB", &null_bst_, false, 1, active_channels);
         }
         else if (nextMode == dramMode::HAB_PIM)
@@ -484,7 +482,7 @@ void PIMKernel::issueConvHaloFills(unsigned in_starting_row, unsigned in_ending_
 {
     halo_transfers_.clear();
     halo_transfer_data_.clear();
-    vector<uint64_t> halo_zero_addrs;  // edge halo cells that need to be zeroed
+    vector<uint64_t> halo_zero_addrs;
     auto addHaloTransfer = [&](uint64_t read_addr, uint64_t write_addr)
     {
         halo_transfers_.push_back({read_addr, write_addr});
@@ -517,7 +515,7 @@ void PIMKernel::issueConvHaloFills(unsigned in_starting_row, unsigned in_ending_
                                     write_addr = pim_addr_mgr_->addrGenSafe(ch, ra_idx, bg_idx, bank_idx, i, cols[3]);
                                     addHaloTransfer(read_addr, write_addr);
 
-                                    // The left and right edges of the image have no neighbor so save them to be zeroed
+                                    // sets image edges to 0
                                     if (k == 0)
                                         halo_zero_addrs.push_back(pim_addr_mgr_->addrGenSafe(ch, ra_idx, bg_idx, bank_idx, i, cols[1]));
                                     if (k == (num_channels_per_row - 1))
@@ -566,7 +564,6 @@ void PIMKernel::issueConvHaloFills(unsigned in_starting_row, unsigned in_ending_
                              &halo_transfer_data_[t]);
     }
 
-    // Write zeros to the edge halo cells so they do not keep old data
     for (uint64_t write_addr : halo_zero_addrs)
         mem_->addTransaction(true, write_addr, "HALO_FILL_ZERO", &zero_bst_);
 
@@ -735,7 +732,7 @@ void PIMKernel::issueConvAlignTransfers(unsigned in_ending_row, int output_rows_
 
     for (uint64_t write_addr : zero_write_addrs_)
     {
-        // Use zero_bst_ because null_bst_ gets overwritten by reads and is not always zero
+        // null_bst_ gets overwritten by reads
         mem_->addTransaction(true, write_addr, "ALIGN_PARTIAL_RESULTS_ZERO", &zero_bst_);
     }
 
@@ -809,7 +806,7 @@ void PIMKernel::executeConv(NumpyBurstType* w_data, NumpyBurstType* i_data, unsi
     pim_cmds = PIMCmdGen::getPIMCmds(KernelType::CONV, 0, z_per_pim);
     setControl(&bst_hab_pim_, true, getToggleCond(), false, true, true);
     setControl(&bst_rst_grf_, true, getToggleCond(), false, true, false, false);
-    // Set up bst_hab_ so leaving HAB_PIM mode works, otherwise the kernel hangs
+    // needed to exit HAB_PIM
     setControl(&bst_hab_, false, getToggleCond(), false, false, false);
     parkIn();
     changePIMMode(dramMode::SB, dramMode::HAB, num_working_channels);
