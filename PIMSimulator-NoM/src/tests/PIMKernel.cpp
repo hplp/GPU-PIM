@@ -1023,7 +1023,13 @@ void PIMKernel::computeConv(NumpyBurstType* data, unsigned starting_row, int act
                             string str = "WRIO_TO_GRF_";
                             uint64_t addr = pim_addr_mgr_->addrGen(ch_idx, ra_idx, 0, 0, pim_reg1_ra_, 0x10 + gidx + k*8);
 
+#ifdef NO_STORAGE
+                            // Dummy performance tensors contain shape metadata only.
+                            // Preserve the weight-load transaction without indexing absent data.
+                            mem_->addTransaction(true, addr, str, &null_bst_);
+#else
                             mem_->addTransaction(true, addr, str, &data->getBurst(64*k1 + 16*m1 + j, i*4 + k*2 + gidx/3, kernel_row, gidx%3));
+#endif
                         }
                     }
                 }

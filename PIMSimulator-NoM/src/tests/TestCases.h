@@ -14,6 +14,8 @@
 #define __TEST_CASES_H__
 
 #include <stdio.h>
+#include <cstdlib>
+#include <stdexcept>
 
 #include <iostream>
 #include <memory>
@@ -36,7 +38,9 @@ struct PIMTestConfig
 
 inline shared_ptr<MultiChannelMemorySystem> makeTestMemory(const PIMTestConfig& config = {})
 {
-    return make_shared<MultiChannelMemorySystem>(config.device_file, config.system_file,
+    const char* system_override = std::getenv("PIM_SYSTEM_CONFIG");
+    return make_shared<MultiChannelMemorySystem>(config.device_file,
+                                                 system_override ? system_override : config.system_file,
                                                  ".", "example_app", config.memory_mb);
 }
 
@@ -174,13 +178,24 @@ class DataDim
         {
             case KernelType::CONV:
             {
-                string base_dir = "data/conv/";
+                const char* data_override = std::getenv("PIM_CONV_DATA_DIR");
+                string base_dir = data_override ? data_override : "data/conv";
+                base_dir += "/";
 
                 input_npbst_.loadFp16Act(base_dir + "input.npy");
                 weight_npbst_.loadFp16Ker(base_dir + "weight.npy");
                 output_npbst_.loadFp16Act(base_dir + "output.npy");
 
-                // TODO: Check whether dimensions need to set again here?
+                if (input_npbst_.shape != vector<unsigned long>{
+                        static_cast<unsigned long>(input_depth_), static_cast<unsigned long>(input_height_),
+                        static_cast<unsigned long>(input_width_)} ||
+                    weight_npbst_.shape != vector<unsigned long>{
+                        static_cast<unsigned long>(kernel_count_), static_cast<unsigned long>(input_depth_),
+                        static_cast<unsigned long>(kernel_size_), static_cast<unsigned long>(kernel_size_)} ||
+                    output_npbst_.shape != vector<unsigned long>{
+                        static_cast<unsigned long>(kernel_count_), static_cast<unsigned long>(input_height_),
+                        static_cast<unsigned long>(input_width_)})
+                    throw std::invalid_argument("CONV reference file shapes disagree with requested workload");
 
                 return;
             }

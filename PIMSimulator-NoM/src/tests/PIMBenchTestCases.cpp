@@ -47,6 +47,31 @@ TEST_F(PIMBenchFixture, conv)
     expectPIMBench(2.0);
 }
 
+// Project timing path: reuse validated PIM execution without the unfinished
+// non-PIM baseline or its speedup assertion. Input placement/readback excluded.
+TEST(PIMProjectBench, conv)
+{
+#ifndef NO_STORAGE
+    FAIL() << "Project performance simulation requires NO_STORAGE=1";
+    return;
+#endif
+    ASSERT_EQ(std::getenv("PIM_CONV_NOM"), nullptr) << "Project benchmark must run without NoM";
+    const auto height = getEnvUnsigned("PIM_CONV_H", 224);
+    const auto width = getEnvUnsigned("PIM_CONV_W", 224);
+    const auto depth = getEnvUnsigned("PIM_CONV_D", 64);
+    const auto outputs = getEnvUnsigned("PIM_CONV_COUT", depth);
+    ASSERT_EQ(getEnvUnsigned("PIM_CONV_K", 3), 3u);
+    auto kernel = makeTestKernel(makeTestMemory());
+    DataDim data(KernelType::CONV, height, width, depth, 3, outputs, false);
+    const auto input = kernel->loadConvTensor(data.input_npbst_, 0, true);
+    kernel->executeConvLayer(data.weight_npbst_, input, false);
+    kernel->runPIM();
+    const auto cycles = kernel->getCycle();
+    ASSERT_GT(cycles, 0u);
+    RecordProperty("pim_cycles", std::to_string(cycles));
+    std::cout << "PIM_PROJECT_CONV_CYCLES=" << cycles << std::endl;
+}
+
 TEST_F(PIMBenchFixture, gemv)
 {
     setPIMBenchTestCase(KernelType::GEMV, 4096, 4096);  // (KernelType, out_vec, in_vec)

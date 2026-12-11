@@ -224,6 +224,118 @@ Legacy performance filters include `PIMBenchFixture.gemv`, `.mul`, `.add`, and `
 
 ## Performance experiments
 
+### Functional convolution sweep (non-NoM)
+
+Run the sequential functional sweep with a Python environment containing NumPy,
+SCons, and the simulator build dependencies:
+
+```bash
+python3 run_conv_functional_sweep.py
+```
+
+The script builds with `scons NO_STORAGE=0 NO_LIBRARY=1`, then generates and
+checks each case in a separate simulator process. It always removes
+`PIM_CONV_NOM` from the child environment. To inspect cases without building or
+running:
+
+```bash
+python3 run_conv_functional_sweep.py --list
+```
+
+The nine default cases include the seven previous performance-sweep shapes
+(with output depth equal to input depth) and the VGG transitions 64→128 at
+112×112 and 128→256 at 56×56. These are a finite regression matrix, not an
+exhaustive enumeration of every dimension accepted by the mapping. Running the
+sweep establishes which cases pass; their presence in the list is not a claim
+that they have all been numerically validated already.
+
+Each run creates `logs/functional_conv_<UTC timestamp>/` with isolated `.npy`
+references, configuration copies, generation/simulation logs, GoogleTest XML,
+and `summary.json`. Tracked baseline data and `system_hbm_64ch.ini` are left
+unchanged. The script continues after a failed case and returns a nonzero exit
+code if any case fails; use `--stop-on-error` to stop at the first failure.
+
+```bash
+# Reuse a freshly built storage-enabled executable:
+python3 run_conv_functional_sweep.py --no-build --sim ./sim
+
+# Supply other supported shapes, one case per line:
+# configured_channels input_depth height width output_depth
+python3 run_conv_functional_sweep.py --cases my_conv_cases.txt
+```
+
+Custom case files accept blank lines and `#` comments. Channel counts must be
+powers of two; the current mapping's even-row and complete-stripe constraints
+still apply. `--seed` controls deterministic data generation and `--output-dir`
+selects a new results directory. Large cases can take substantial time and disk
+space because all references and logs are retained.
+
+`data/conv/gen_sweep_data.py` generates dense signed FP16 inputs and weights
+scaled by 0.125, then computes a NumPy FP32-accumulated 3×3, stride-1,
+zero-padding-1 convolution followed by ReLU and FP16 conversion. The original
+`gen_conv.py` and baseline data are unchanged. Simulation uses the existing
+FP16 acceptance tolerances; these checks do not imply bitwise equivalence to
+FP32 accumulation.
+
+For a single custom functional run, `PIM_CONV_D`, `PIM_CONV_H`, `PIM_CONV_W`,
+`PIM_CONV_COUT`, and `PIM_CONV_K` select dimensions. `PIM_CONV_DATA_DIR` selects
+matching `input.npy`, `weight.npy`, and `output.npy`; mismatched file shapes fail.
+`PIM_SYSTEM_CONFIG` selects a configuration copy. With these variables unset,
+the original default functional command and data remain valid. Functional
+convolution explicitly fails in a `NO_STORAGE=1` build.
+
+### Project performance sweep (non-NoM)
+
+Use the project-specific runner for PIM convolution timing:
+
+```bash
+python3 run_conv_performance_sweep.py
+```
+
+It builds with `scons NO_STORAGE=1 NO_LIBRARY=1` by default and runs only
+`PIMProjectBench.conv`, explicitly without NoM. No reference generation or NumPy
+installation is required for timing. The older `run_conv_pimbench_sweep.sh`
+remains available for broader research and is not the class-project runner.
+
+The project benchmark reuses `loadConvTensor(..., true)` and
+`executeConvLayer(..., false)`, followed by `runPIM()`. It measures the complete
+existing convolution schedule (including final-writeback ReLU, halo fill,
+weight-load transactions, computation, alignment, and accumulation) with input
+activations assumed resident. It excludes initial activation upload and final
+host readback. It does not execute the legacy non-PIM traffic baseline or report
+that baseline's speedup ratio. Results are raw simulated cycles; no batch-size
+or spare-channel normalization is applied.
+
+Both project runners share the same default nine-case matrix and five-column
+custom case-file format through `conv_sweep_common.py`. Run correctness first,
+then optionally enforce matching successful functional cases:
+
+```bash
+python3 run_conv_functional_sweep.py --cases my_conv_cases.txt
+python3 run_conv_performance_sweep.py --cases my_conv_cases.txt \
+  --functional-summary logs/functional_conv_<timestamp>/summary.json
+```
+
+With `--functional-summary`, missing or failed cases are rejected before building
+or timing. Without it, performance results explicitly record functional
+validation as `not_checked`; performance success is not correctness evidence.
+
+```bash
+python3 run_conv_performance_sweep.py --list
+python3 run_conv_performance_sweep.py --no-build --sim ./sim --stop-on-error
+```
+
+`logs/performance_conv_<UTC timestamp>/` contains per-case configuration copies,
+console logs, GoogleTest XML with a `pim_cycles` property, and `summary.json`.
+Each result records dimensions, configured/active channels, rows per PIM,
+cycles, build mode, non-NoM selection, validation status, and exit status. Failed
+cases retain their logs and cause a nonzero overall exit code. The tracked
+configuration is never edited.
+
+`--no-build` requires an existing project-capable no-storage executable; the
+benchmark rejects a storage-enabled build. Both SCons modes still produce the
+same `./sim`, so let the respective runner rebuild when switching modes.
+
 ### Run the supplied sweep
 
 Build the performance executable first, then run on Linux with GNU `sed`:
@@ -253,7 +365,7 @@ env -u PIM_CONV_NOM STOP_ON_ERROR=1 REBUILD=1 \
   BUILD_CMD='scons NO_STORAGE=1' bash run_conv_pimbench_sweep.sh
 ```
 
-Use the explicit performance build command when requesting a rebuild: the script's default `BUILD_CMD` is plain `scons`. Also unset inherited `PIM_CONV_K` and `PIM_CONV_COUT`, or leave them at the documented defaults, to reproduce the supplied experiment set.
+The legacy script now defaults to `REBUILD=1` and `BUILD_CMD='scons NO_STORAGE=1 NO_LIBRARY=1'`, so it explicitly builds the no-storage performance executable. Use `REBUILD=0` only to reuse an executable already built in that mode. Also unset inherited `PIM_CONV_K` and `PIM_CONV_COUT`, or leave them at the documented defaults, to reproduce the supplied experiment set.
 
 ### Collect and interpret results
 

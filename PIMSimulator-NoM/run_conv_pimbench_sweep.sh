@@ -5,8 +5,8 @@ set -Eeuo pipefail
 CONFIG_FILE="system_hbm_64ch.ini"
 LOG_DIR="${LOG_DIR:-logs}"
 LOG="${LOG:-${LOG_DIR}/pimbench_conv_sweep_$(date -u +%Y%m%d_%H%M%S).log}"
-REBUILD="${REBUILD:-0}"
-BUILD_CMD="${BUILD_CMD:-scons}"
+REBUILD="${REBUILD:-1}"
+BUILD_CMD="${BUILD_CMD:-scons NO_STORAGE=1 NO_LIBRARY=1}"
 STOP_ON_ERROR="${STOP_ON_ERROR:-0}"
 
 mkdir -p "$LOG_DIR"

@@ -64,13 +64,30 @@ TEST_F(PIMKernelFixture, gemv_tree)
 
 TEST_F(PIMKernelFixture, conv)
 {
+#ifdef NO_STORAGE
+    FAIL() << "Functional convolution requires a storage-enabled build (NO_STORAGE=0)";
+    return;
+#endif
     shared_ptr<PIMKernel> kernel = make_pim_kernel();
-
-    uint32_t input_height  = 224;
-    uint32_t input_width   = 224;
-    uint32_t input_depth   = 64;
-    uint32_t kernel_size  = 3;
-    uint32_t kernel_count = 64;
+    auto dimension = [](const char* name, uint32_t fallback) -> uint32_t {
+        const char* value = std::getenv(name);
+        if (!value) return fallback;
+        size_t consumed = 0;
+        const auto parsed = std::stoul(value, &consumed);
+        if (consumed != std::string(value).size() || !parsed || parsed > UINT32_MAX)
+            throw std::invalid_argument(std::string("Invalid convolution dimension: ") + name);
+        return static_cast<uint32_t>(parsed);
+    };
+    uint32_t input_height = dimension("PIM_CONV_H", 224);
+    uint32_t input_width = dimension("PIM_CONV_W", 224);
+    uint32_t input_depth = dimension("PIM_CONV_D", 64);
+    uint32_t kernel_size = dimension("PIM_CONV_K", 3);
+    uint32_t kernel_count = dimension("PIM_CONV_COUT", input_depth);
+    // Check mapping before loading potentially large reference arrays.
+    kernel->describeConvTensor(input_depth, input_height, input_width);
+    kernel->describeConvTensor(kernel_count, input_height, input_width);
+    if (kernel_size != 3)
+        throw std::invalid_argument("Functional convolution supports only 3x3 kernels");
 
     DataDim *dim_data = new DataDim(KernelType::CONV, input_height, input_width, input_depth, 
                                         kernel_size, kernel_count, true);
