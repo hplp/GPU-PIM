@@ -17,6 +17,7 @@
 
 #include "AddressMapping.h"
 #include "tests/PIMCmdGen.h"
+#include "tests/ConvPlacement.h"
 
 void PIMKernel::runPIM()
 {
@@ -298,15 +299,15 @@ void PIMKernel::preloadConv(NumpyBurstType* operand, unsigned& ending_row, unsig
     unsigned row = starting_row, col = 0, starting_col = 0;
     uint64_t addr;
 
-    int x_count = operand->bShape[2] / 14;
-    int pim_per_x =  num_total_pim_blocks_ / x_count;
-    int z_count = operand->bShape[0] / 4; //TODO: Check whether ceil is needed
-    int allo_per_pim = ceil((double)(z_count * operand->bShape[1]) / pim_per_x);
-    int z_per_pim = (z_count <= allo_per_pim) ? z_count : allo_per_pim;
-    int y_per_pim = allo_per_pim / z_per_pim;
-    int pim_per_channel = num_total_pim_blocks_ / num_pim_chans_; // TODO: Check whether we can use num_pim_blocks_ since number of ranks is always 1
-    
-    unused_channels = x_count * (pim_per_x - (z_count * operand->bShape[1] / allo_per_pim)) / pim_per_channel;
+    const auto placement = getConvPlacement(operand->bShape[1], operand->bShape[2],
+                                            num_pim_chans_, num_pim_blocks_ * num_pim_ranks_);
+    int z_count = operand->bShape[0] / 4;
+    if (operand->bShape[0] % 4 || z_count <= 0)
+        throw std::invalid_argument("CONV placement requires depth divisible by 64");
+    int z_per_pim = z_count;
+    int y_per_pim = placement.rows_per_pim;
+    int allo_per_pim = z_per_pim * y_per_pim;
+    unused_channels = num_pim_chans_ - placement.active_channels;
     ending_row = starting_row + allo_per_pim;
 
     if (skip_allocation) return;
@@ -751,13 +752,16 @@ void PIMKernel::executeConv(NumpyBurstType* w_data, NumpyBurstType* i_data, unsi
     unsigned current_row = in_starting_row;
     unsigned row, col;
     unsigned num_working_channels = num_pim_chans_ - unused_channels;
-    unsigned num_working_pim_blocks = num_working_channels * num_total_pim_blocks_ / num_pim_chans_;
 
     int z_count = i_data->bShape[0] / 4; //TODO: Check whether ceil is needed
     int iter_count_1 = w_data->bShape[0] / 64; //TODO: Check whether ceil is needed
-    int allo_per_pim = (z_count * i_data->bShape[1] * i_data->bShape[2]) / (14 * num_working_pim_blocks); // Doesn't need ceil_div since it is handled earlier
-    int z_per_pim = (z_count <= allo_per_pim) ? z_count : allo_per_pim;
-    int y_per_pim = allo_per_pim / z_per_pim;
+    const auto placement = getConvPlacement(i_data->bShape[1], i_data->bShape[2],
+                                            num_pim_chans_, num_pim_blocks_ * num_pim_ranks_);
+    if (placement.active_channels != num_working_channels)
+        throw std::invalid_argument("CONV active channels disagree with placement");
+    int z_per_pim = z_count;
+    int y_per_pim = placement.rows_per_pim;
+    int allo_per_pim = z_per_pim * y_per_pim;
     int output_rows_per_pim = y_per_pim * iter_count_1;
 
     out_ending_row = in_ending_row + output_rows_per_pim;
@@ -767,7 +771,10 @@ void PIMKernel::executeConv(NumpyBurstType* w_data, NumpyBurstType* i_data, unsi
         exit(-1);
     }
 
-    int channel_shift = i_data->bShape[2] / 28;
+    // preloadConv visits width tiles outside the height/channel traversal.
+    // Neighboring width tiles therefore start one vertical stripe apart.
+    int width_tiles = i_data->bShape[2] / 28;
+    int channel_shift = width_tiles > 0 ? num_working_channels / width_tiles : 0;
     if (z_count <= 0 || iter_count_1 <= 0 || allo_per_pim <= 0 || z_per_pim <= 0 ||
         y_per_pim <= 0)
     {
@@ -785,7 +792,7 @@ void PIMKernel::executeConv(NumpyBurstType* w_data, NumpyBurstType* i_data, unsi
                   << i_data->bShape[2] << std::endl;
         exit(-1);
     }
-    if ((num_working_channels % channel_shift) != 0)
+    if (width_tiles <= 0 || (num_working_channels % width_tiles) != 0)
     {
         std::cerr << "ERROR: CONV channel count must be divisible by channel_shift. channels="
                   << num_working_channels << " channel_shift=" << channel_shift << std::endl;
@@ -1082,12 +1089,14 @@ void PIMKernel::readResultConv(BurstType* resultBst, NumpyBurstType* result, uns
     uint64_t addr;
 
     unsigned num_working_channels = num_pim_chans_ - unused_channels;
-    unsigned num_working_pim_blocks = num_working_channels * num_total_pim_blocks_ / num_pim_chans_;
 
     int z_count = result->bShape[0] / 4; //TODO: Check whether ceil is needed
-    int allo_per_pim = (z_count * result->bShape[1] * result->bShape[2]) / (14 * num_working_pim_blocks); // Doesn't need ceil_div since it is handled earlier
-    int z_per_pim = (z_count <= allo_per_pim) ? z_count : allo_per_pim;
-    int y_per_pim = allo_per_pim / z_per_pim;
+    const auto placement = getConvPlacement(result->bShape[1], result->bShape[2],
+                                            num_pim_chans_, num_pim_blocks_ * num_pim_ranks_);
+    if (placement.active_channels != num_working_channels)
+        throw std::invalid_argument("CONV active channels disagree with placement");
+    int z_per_pim = z_count;
+    int y_per_pim = placement.rows_per_pim;
 
     for (int x = 0; x < result->bShape[2]; x += 28)
     {

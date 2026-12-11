@@ -87,6 +87,28 @@ The execution path in [PIMKernel.cpp](src/tests/PIMKernel.cpp) has four phases:
 
 The current kernel is specialized around a **3×3 convolution** and its bank layout. It contains fixed three-row loops, 14-entry interior tiles, width tiling in units of 28, and output-channel iteration in groups of 64. Environment variables expose dimensions, but do not imply support for arbitrary shapes or kernel sizes. Use the supplied sweep configurations as the documented experiment set.
 
+Activation placement now assigns an even number of spatial rows to each PIM,
+so allocation boundaries align with stride-2 pooling. The selector chooses the
+smallest even divisor of the activation height that fits complete, equally sized
+channel stripes for all width tiles. All 64-channel input chunks for a spatial
+row remain in the same PIM allocation. Unsupported shapes are rejected rather
+than silently truncated. Placement, execution, and output retrieval use the same
+selector (`src/tests/ConvPlacement.h`).
+
+The configured channel count remains unchanged (and can remain a power of two);
+unused channels are excluded from convolution's active transaction schedule:
+
+| Spatial size | Configured channels | Rows per PIM | Active channels |
+|---|---:|---:|---:|
+| 448×448 | 64 | 28 | 64 |
+| 224×224 | 64 | 8 | 56 |
+| 112×112 | 16 | 14 | 8 |
+| 56×56 | 4 | 14 | 2 |
+
+These counts apply to the supplied depths, which are multiples of 64. Complete
+channel stripes can leave more than one or two channels idle. Spare-channel
+batch scheduling and throughput normalization are not implemented by this change.
+
 ## Building and running
 
 Run all commands below from **`PIMSimulator-NoM`**, not the enclosing gem5 repository:
