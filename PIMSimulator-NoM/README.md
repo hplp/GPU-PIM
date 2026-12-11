@@ -326,6 +326,9 @@ pooling implementation.
 
 ## Configurable VGG-style blocks (non-NoM)
 
+For sequential functional and performance sweeps covering supported VGG13/16/19
+block shapes and synthetic depth-scaling cases, see [VGG block sweeps](VGG_BLOCK_SWEEPS.md).
+
 `executeVggBlock(weights, input)` executes one or more existing 3×3 Conv→ReLU
 stages followed by the existing 2×2/stride-2 max pooling kernel. The default
 functional workload is the VGG13-style sequence **64→64→64**, at 224×224,
