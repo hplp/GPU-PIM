@@ -32,6 +32,7 @@
 #define __MULTI_CHANNEL_MEMORY_SYSTEM_H__H__
 
 #include <string>
+#include <map>
 #include <vector>
 
 #include "AddressMapping.h"
@@ -49,6 +50,10 @@ namespace DRAMSim
 class MultiChannelMemorySystem : public MemoryObject
 {
   public:
+    struct RequestCounts { uint64_t reads = 0, writes = 0; };
+    // Accepted API requests, not internal bank operations or DRAM commands.
+    void enableRequestCounting() { countRequests_ = true; }
+    const std::map<std::string, RequestCounts>& getRequestCounts() const { return requestCounts_; }
     MultiChannelMemorySystem(const string& dev, const string& sys, const string& pwd,
                              const string& trc, unsigned megsOfMemory, string* visFilename = NULL);
     virtual ~MultiChannelMemorySystem();
@@ -106,6 +111,16 @@ class MultiChannelMemorySystem : public MemoryObject
     }
 
   private:
+    bool countRequests_ = false;
+    std::map<std::string, RequestCounts> requestCounts_;
+    void countRequest(bool accepted, bool write, const std::string& tag)
+    {
+        if (accepted && countRequests_)
+        {
+            auto& count = requestCounts_[tag];
+            if (write) ++count.writes; else ++count.reads;
+        }
+    }
     unsigned findChannelNumber(uint64_t addr);
     void actual_update();
 

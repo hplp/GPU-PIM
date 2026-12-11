@@ -132,6 +132,8 @@ class PIMKernel
                                   unsigned begin_row = 0) const;
     ConvTensor loadConvTensor(NumpyBurstType& data, unsigned begin_row = 0,
                               bool skip_allocation = false);
+    // Null source/destination is permitted only in NO_STORAGE timing builds.
+    void writeConvTensor(const ConvTensor& tensor, BurstType* source);
     ConvLayerResult describeConvLayer(const NumpyBurstType& weights, const ConvTensor& input) const;
     VGGBlockResult describeVggBlock(const vector<NumpyBurstType>& weights, const ConvTensor& input) const;
     VGGBlockResult executeVggBlock(vector<NumpyBurstType>& weights, const ConvTensor& input);

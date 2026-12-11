@@ -420,10 +420,17 @@ scons NO_STORAGE=1 NO_LIBRARY=1
 env -u PIM_CONV_NOM ./sim --gtest_filter=PIMProjectBench.vgg_block
 ```
 
-The same block runner measures raw cycles with input assumed resident and no
-host checkpoints/readback. It includes all existing convolution phases,
+The benchmark now reports initial activation-write cycles, block-execution
+cycles, final pooled-output-read cycles, and their total. Each phase drains
+before the next begins. `pim_cycles` remains an alias for block-execution cycles;
+use `total_cycles` for the complete write→block→read measurement. There are no
+intermediate validation checkpoints. Block execution includes all existing convolution phases,
 intermediate halo preparation, fused ReLU writeback, pooling, microcode
-programming, and mode transitions. `PIM_VGG_DATA_DIR` selects the same manifest
+programming, and mode transitions. Accepted host-issued read/write request
+counts and host data-transfer counts are reported per phase and in total,
+with per-tag breakdowns separating PIM triggers/control from data movement.
+See [sweep metric definitions](VGG_BLOCK_SWEEPS.md#interpreting-the-output).
+`PIM_VGG_DATA_DIR` selects the same manifest
 as functional simulation; timing reads only the manifest, not numerical arrays.
 Without a directory override, `PIM_VGG_CHANNELS` is a comma-separated channel
 list (default `64,64,64`) and `PIM_VGG_H/W` default to 224. If a directory is
@@ -445,7 +452,8 @@ tests cover these depths and nonzero input placement. The ten-test block,
 pooling, indexing, and placement regression bundle passed, as did the existing
 standalone convolution fixture at 64×8×28.
 
-The matching three- and four-convolution non-NoM performance cases measured
+Before initial/final transfer timing was added, the matching three- and
+four-convolution non-NoM performance cases measured
 2,177,030 and 2,891,942 cycles respectively, with `system_hbm_1ch.ini`, input
 row 0, and `NO_STORAGE=1`. This is
 resident block execution including kernel setup, excluding host input upload

@@ -124,9 +124,16 @@ Each run writes `summary.csv`, `summary.json`, the selected `cases.json`,
 and per-case configuration, simulation log and GoogleTest XML. Functional
 runs also retain the generated input, weights, stage outputs and seed.
 
-- `pim_cycles` is simulated latency for one resident block, including all kernel
-  setup, convolution/ReLU stages and terminal pooling. Host input upload and
-  final readback are excluded. It is not host wall time or a CPU/GPU speedup.
+- `input_write_cycles` measures one full activation upload in the existing
+  convolution layout. `block_execution_cycles` measures all kernel setup,
+  convolution/ReLU stages, halo/alignment transfers and terminal pooling.
+  `output_read_cycles` measures one full pooled-output readback.
+- `total_cycles` is their sum: input write → block → output read. Each phase
+  drains all pending transactions before the next starts. Input writes can
+  affect initial DRAM state, so the block component may differ from older
+  benchmarks that assumed resident input without simulating its upload.
+- `pim_cycles` remains an alias for `block_execution_cycles` for compatibility.
+  All cycle metrics are simulator cycles, not host wall time or CPU/GPU speedup.
 - `elapsed_seconds` is host execution time (including generation in functional
   mode), useful for planning runs, not for architectural speedup claims.
 - `replicas_on_64_channels = 64 / configured_channels` assumes independent
@@ -135,13 +142,55 @@ runs also retain the generated input, weights, stage outputs and seed.
 - `amortized_cycles_per_sample_64ch = pim_cycles / replicas_on_64_channels`
   represents this ideal throughput normalization. Keep raw latency alongside
   it. Do not label the normalized number as single-sample latency.
+- `amortized_total_cycles_per_sample_64ch` normalizes `total_cycles` by the same
+  replica count. It makes the same ideal independent-replica assumption,
+  including transfers; shared host bandwidth contention is not modeled.
 - `active_channels` and `channel_utilization` retain the effect of idle
   channels within each configured group. Do not additionally divide by the
   active-channel fraction: that would assume a packing scheme not simulated.
 - `convolution_macs` counts dense 3x3 MACs, including padded positions; it
   excludes ReLU and pooling operations. One MAC is one multiply-accumulate.
-- No per-phase timing or separate pooling contribution is inferred from the
-  combined block measurement.
+- No internal convolution-subphase timing or separate pooling contribution is
+  inferred from the combined block-execution measurement.
+
+### Host traffic counts
+
+Each of `input`, `block`, `output`, and `total` has these counter suffixes:
+
+- `_host_request_read_count` and `_host_request_write_count`: all accepted
+  read/write requests submitted through the memory-system API. This includes
+  ordinary host data transfers, register/control programming, and PIM-trigger
+  requests. Count each request once, even if it waits in a queue. Barriers,
+  DRAM ACT/PRE/refresh commands and internal per-bank PIM operations are excluded.
+- `_host_data_read_count` and `_host_data_write_count`: the data-transfer
+  subset, identified by existing operation tags: `CONV_INPUT`, `POOL_OUTPUT`,
+  `HALO_FILL_*`, `ALIGN_PARTIAL_RESULTS_*`, and `WRIO_TO_GRF_`. These include
+  host-mediated rearrangement reads/writes, boundary-zero writes, and repeated
+  weight streaming into PIM registers. Control programming and PIM computation
+  triggers are excluded from this subset.
+- `_tag_<operation>_read_count` and `_tag_<operation>_write_count`: the detailed
+  accepted-request breakdown. This allows auditing or regrouping the categories.
+
+Counts are burst transactions, not scalar FP16 values. `transaction_bytes`
+records the configured host burst size (32 bytes in this setup). Do not treat
+PIM-trigger requests as transferring that amount of activation data or multiply
+them by the number of banks. The input write count equals `Cin*H*W/16`; the
+output read count equals `Cout*(H/2)*(W/2)/16`. No intermediate validation
+readbacks are part of performance timing or counts.
+
+The sweep requires timing schema 2 and checks phase cycle/count sums. Rebuild
+an older simulator rather than mixing old block-only output with these results.
+
+The schema-2 end-to-end smoke test (64→64→64, 8x28, one configured channel,
+input row 0) passed functional validation and measured 2,204 input-write cycles,
+731,148 block cycles, and 491 output-read cycles: 733,843 total. Input traffic
+was 896 writes and final output traffic was 224 reads, matching the tensor
+sizes exactly. Block host data traffic was 1,472 reads and 11,264 writes;
+including control/PIM triggers, block request counts were 133,104 reads and
+13,127 writes. Phase and per-tag sums were checked, and malformed timing/count
+reports were rejected. The ten-test functional regression bundle, including
+request-counter overload/drain checks and exact three/four-layer block tests,
+also passed. This smoke test is not a result for the full report sweep.
 
 For the report, show canonical model-shape latency separately from synthetic
 scaling. Compare depth 2/3/4 within each synthetic size, and report configured

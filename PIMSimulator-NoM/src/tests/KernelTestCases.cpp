@@ -790,3 +790,28 @@ TEST(PIMVggBlock, ThreeAndFourConvolutionsWithChannelChanges)
     }
 }
 #endif
+
+TEST(PIMTraffic, CountsAcceptedRequestsAcrossAllOverloads)
+{
+    PIMTestConfig config;
+    config.system_file = "system_hbm_1ch.ini";
+    config.memory_mb = 512;
+    auto memory = makeTestMemory(config);
+    memory->enableRequestCounting();
+    BurstType data;
+    EXPECT_TRUE(memory->addTransaction(true, 0, &data));
+    EXPECT_TRUE(memory->addTransaction(false, 32, "tagged", &data));
+    auto* request = new Transaction(DATA_WRITE, 64, "pointer", &data);
+    EXPECT_TRUE(memory->addTransaction(request));
+    auto before = memory->getRequestCounts();
+    EXPECT_EQ(before.at("").writes, 1u);
+    EXPECT_EQ(before.at("tagged").reads, 1u);
+    EXPECT_EQ(before.at("pointer").writes, 1u);
+    auto kernel = makeTestKernel(memory);
+    kernel->runPIM();
+    const auto& after = memory->getRequestCounts();
+    // Draining/retries inside MemorySystem must not count requests again.
+    EXPECT_EQ(after.at("").writes, 1u);
+    EXPECT_EQ(after.at("tagged").reads, 1u);
+    EXPECT_EQ(after.at("pointer").writes, 1u);
+}

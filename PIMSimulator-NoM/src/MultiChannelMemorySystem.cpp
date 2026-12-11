@@ -447,7 +447,12 @@ ostream& MultiChannelMemorySystem::getLogFile()
 bool MultiChannelMemorySystem::addTransaction(Transaction* trans)
 {
     unsigned channelNumber = findChannelNumber(trans->address);
-    return channels[channelNumber]->addTransaction(trans);
+    const auto type = trans->transactionType;
+    const auto tag = trans->tag;
+    const bool accepted = channels[channelNumber]->addTransaction(trans);
+    if (type == DATA_READ || type == DATA_WRITE)
+        countRequest(accepted, type == DATA_WRITE, tag);
+    return accepted;
 }
 
 bool MultiChannelMemorySystem::addBarrier(int chanId)
@@ -459,14 +464,18 @@ bool MultiChannelMemorySystem::addBarrier(int chanId)
 bool MultiChannelMemorySystem::addTransaction(bool isWrite, uint64_t addr, BurstType* data)
 {
     unsigned channelNumber = findChannelNumber(addr);
-    return channels[channelNumber]->addTransaction(isWrite, addr, data);
+    const bool accepted = channels[channelNumber]->addTransaction(isWrite, addr, data);
+    countRequest(accepted, isWrite, "");
+    return accepted;
 }
 
 bool MultiChannelMemorySystem::addTransaction(bool isWrite, uint64_t addr, const std::string& tag,
                                               BurstType* data)
 {
     unsigned channelNumber = findChannelNumber(addr);
-    return channels[channelNumber]->addTransaction(isWrite, addr, tag, data);
+    const bool accepted = channels[channelNumber]->addTransaction(isWrite, addr, tag, data);
+    countRequest(accepted, isWrite, tag);
+    return accepted;
 }
 
 void MultiChannelMemorySystem::printStats(bool finalStats)

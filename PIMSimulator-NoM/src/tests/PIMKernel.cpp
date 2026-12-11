@@ -317,11 +317,22 @@ ConvTensor PIMKernel::loadConvTensor(NumpyBurstType& data, unsigned begin_row,
     {
         if (data.bData.size() != tensor.burstCount())
             throw std::invalid_argument("CONV activation data size disagrees with shape");
-        visitConvLayout(tensor, [&](uint64_t address, size_t index) {
-            mem_->addTransaction(true, address, &data.bData[index]);
-        });
+        writeConvTensor(tensor, data.bData.data());
     }
     return tensor;
+}
+
+void PIMKernel::writeConvTensor(const ConvTensor& tensor, BurstType* source)
+{
+    const auto expected = describeConvTensor(tensor.depth, tensor.height, tensor.width, tensor.begin_row);
+    if (tensor.end_row != expected.end_row || tensor.active_channels != expected.active_channels)
+        throw std::invalid_argument("Invalid convolution upload descriptor");
+#ifndef NO_STORAGE
+    if (!source) throw std::invalid_argument("Functional upload needs source data");
+#endif
+    visitConvLayout(tensor, [&](uint64_t address, size_t index) {
+        mem_->addTransaction(true, address, "CONV_INPUT", source ? &source[index] : &null_bst_);
+    });
 }
 
 ConvLayerResult PIMKernel::describeConvLayer(const NumpyBurstType& weights, const ConvTensor& input) const
@@ -459,8 +470,11 @@ PoolTensor PIMKernel::executeMaxPool(const ConvTensor& input, unsigned output_be
 void PIMKernel::readMaxPool(const PoolTensor& output, BurstType* destination)
 {
     const auto expected = describeMaxPool(output.input_layout, output.begin_row);
-    if (!destination || output.end_row != expected.end_row)
+    if (output.end_row != expected.end_row)
         throw std::invalid_argument("Invalid pooling readback descriptor/destination");
+#ifndef NO_STORAGE
+    if (!destination) throw std::invalid_argument("Functional pooling readback needs a destination");
+#endif
     const auto& input = output.input_layout;
     const unsigned groups = input.depth / 64;
     const unsigned rows = (input.end_row - input.begin_row) / groups;
@@ -480,7 +494,7 @@ void PIMKernel::readMaxPool(const PoolTensor& output, BurstType* destination)
                 const auto address = pim_addr_mgr_->addrGenSafe(channel, rank, bg, bank, row, col);
                 const size_t index = size_t(chunk) * output.height() * output.width() +
                                       y * output.width() + x;
-                mem_->addTransaction(false, address, "POOL_OUTPUT", &destination[index]);
+                mem_->addTransaction(false, address, "POOL_OUTPUT", destination ? &destination[index] : &null_bst_);
             }
 }
 

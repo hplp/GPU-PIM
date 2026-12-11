@@ -31,7 +31,33 @@ def report(path, test_name, timing):
         cycles = int(value.attrib['value'])
         if cycles <= 0:
             raise ValueError('Cycle count must be positive')
-        return cycles
+        props = {p.attrib['name']: p.attrib['value'] for p in tests[0].findall('properties/property')}
+        if props.get('timing_schema_version') != '2':
+            raise ValueError('Rebuild simulator: phased timing schema 2 is required')
+        metrics = {key: int(value) for key, value in props.items()
+                   if key.endswith(('_cycles', '_read_count', '_write_count'))
+                   or key in ('transaction_bytes', 'timing_schema_version')}
+        if any(value < 0 for value in metrics.values()):
+            raise ValueError('Negative timing or traffic metric')
+        phases = ('input_write_cycles', 'block_execution_cycles', 'output_read_cycles')
+        if any(metrics[k] <= 0 for k in phases) or sum(metrics[k] for k in phases) != metrics['total_cycles']:
+            raise ValueError('Invalid phase timing sum')
+        if metrics['pim_cycles'] != metrics['block_execution_cycles']:
+            raise ValueError('Block cycle alias disagrees')
+        for kind in ('host_request', 'host_data'):
+            for direction in ('read', 'write'):
+                suffix = f'_{kind}_{direction}_count'
+                if sum(metrics[p + suffix] for p in ('input', 'block', 'output')) != metrics['total' + suffix]:
+                    raise ValueError('Traffic counts do not sum to total')
+        for phase in ('input', 'block', 'output', 'total'):
+            for direction in ('read', 'write'):
+                requests = metrics[f'{phase}_host_request_{direction}_count']
+                data = metrics[f'{phase}_host_data_{direction}_count']
+                tagged = sum(value for key, value in metrics.items()
+                             if key.startswith(phase + '_tag_') and key.endswith(f'_{direction}_count'))
+                if data > requests or tagged != requests:
+                    raise ValueError('Traffic subset/tag breakdown disagrees with request totals')
+        return metrics
     return None
 
 
@@ -102,9 +128,10 @@ def main():
                               capture_output=True, text=True)
     (output / 'run_metadata.json').write_text(json.dumps(dict(
         command=sys.argv, mode=args.mode, no_storage=int(timing), use_nom=False,
+        timing_schema_version=2 if timing else None,
         simulator=str(simulator), simulator_sha256=hashlib.sha256(simulator.read_bytes()).hexdigest(),
         git_revision=revision.stdout.strip(),
-        timing_boundary='Resident block, kernel setup included; host upload/readback excluded',
+        timing_boundary='Input write, resident block including setup, final pooled output read; drained phase boundaries',
         normalization='cycles / (64 / configured_channels), ideal independent batch replicas; not latency',
         functional_summary=str(args.functional_summary.resolve()) if args.functional_summary else None), indent=2) + '\n')
     base = (ROOT / 'system_hbm_64ch.ini').read_text()
@@ -118,6 +145,7 @@ def main():
         geometry = plan(case)
         start = time.monotonic()
         stage, status, cycles = 'simulation', 0, None
+        metrics = {}
         if timing:
             case_env.update(PIM_VGG_CHANNELS=','.join(map(str,case['channel_sequence'])),
                             PIM_VGG_H=str(case['height']), PIM_VGG_W=str(case['width']), PIM_VGG_INPUT_ROW='0')
@@ -138,7 +166,10 @@ def main():
                                 case_env, directory / 'simulation.log')
             if not status:
                 try:
-                    cycles = report(xml, 'vgg_block', timing)
+                    parsed = report(xml, 'vgg_block', timing)
+                    if timing:
+                        metrics = parsed
+                        cycles = metrics['block_execution_cycles']
                 except (ValueError, OSError, ET.ParseError, AttributeError, KeyError) as error:
                     print(f'Invalid report: {error}', file=sys.stderr)
                     status = 1
@@ -147,6 +178,9 @@ def main():
                       amortized_cycles_per_sample_64ch=cycles / geometry['replicas_on_64_channels'] if cycles else None,
                       functional_validation='passed' if not timing and not status or identity(case) in verified else 'not_checked',
                       exit_status=status, elapsed_seconds=time.monotonic()-start, directory=str(directory))
+        result.update(metrics)
+        result['amortized_total_cycles_per_sample_64ch'] = (
+            metrics['total_cycles'] / geometry['replicas_on_64_channels'] if metrics else None)
         results.append(result)
         save(output, results)
         print(f"Finished {case['id']}: status={status}, cycles={cycles}; {directory}", flush=True)
