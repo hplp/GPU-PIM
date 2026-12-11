@@ -14,6 +14,7 @@
 #define __PIM_KERNEL_HPP__
 
 #include <memory>
+#include <functional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -25,6 +26,22 @@
 
 using namespace std;
 using namespace DRAMSim;
+
+// Non-owning description of channel-packed activations resident in DRAM.
+// Row intervals are half-open. A layer may reuse scratch after its input ends;
+// callers must preserve any other live tensors in that region themselves.
+struct ConvTensor
+{
+    unsigned depth, height, width;
+    unsigned begin_row, end_row, active_channels;
+    size_t burstCount() const { return size_t(depth / 16) * height * width; }
+};
+
+struct ConvLayerResult
+{
+    ConvTensor output;
+    unsigned scratch_end_row; // output.end_row through this row is temporary
+};
 
 class PIMKernel
 {
@@ -88,6 +105,16 @@ class PIMKernel
     unsigned getResultColGemv(int input_dim, int output_dim);
     void changeBank(pimBankType bank_types, int& cidx, int& rank, int& bg, int& bank,
                     unsigned& startingRow, unsigned& startingCol, unsigned& row, unsigned& col);
+    // Describe/load once, execute any number of layers, read only at checkpoints.
+    ConvTensor describeConvTensor(unsigned depth, unsigned height, unsigned width,
+                                  unsigned begin_row = 0) const;
+    ConvTensor loadConvTensor(NumpyBurstType& data, unsigned begin_row = 0,
+                              bool skip_allocation = false);
+    ConvLayerResult executeConvLayer(NumpyBurstType& weights, const ConvTensor& input,
+                                     bool use_nom = false);
+    // Destination must have burstCount() entries and remain alive until runPIM().
+    void readConvTensor(const ConvTensor& tensor, BurstType* destination);
+
     void preloadConv(NumpyBurstType* operand, unsigned& ending_row, unsigned& unused_channels, unsigned starting_row = 0, bool skip_allocation = false);
     void preloadGemv(NumpyBurstType* operand, unsigned starting_row = 0, unsigned starting_col = 0);
     void preloadNoReplacement(NumpyBurstType* operand, unsigned startingRow, unsigned startingCol);
@@ -116,11 +143,17 @@ class PIMKernel
     void adderTree(BurstType* result, int output_dim, int numTile, int step, fp16* temp);
 
   private:
+    void visitConvLayout(const ConvTensor& tensor,
+                          const std::function<void(uint64_t, size_t)>& visit);
     struct Transfers
     {
         uint64_t read_addr;
         uint64_t write_addr;
     };
+
+    void executeTransfers(const vector<Transfers>& transfers, vector<BurstType>& buffers,
+                           const vector<uint64_t>& zero_addresses, unsigned active_channels,
+                           const string& read_tag, const string& write_tag, const string& zero_tag);
 
     vector<Transfers> halo_transfers_;
     vector<BurstType> halo_transfer_data_;

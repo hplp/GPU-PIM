@@ -26,6 +26,25 @@
 
 using namespace DRAMSim;
 
+// Shared simulator configuration for functional tests and performance fixtures.
+struct PIMTestConfig
+{
+    string device_file = "ini/HBM2_samsung_2M_16B_x64.ini";
+    string system_file = "system_hbm_64ch.ini";
+    unsigned memory_mb = 256 * 64 * 2;
+};
+
+inline shared_ptr<MultiChannelMemorySystem> makeTestMemory(const PIMTestConfig& config = {})
+{
+    return make_shared<MultiChannelMemorySystem>(config.device_file, config.system_file,
+                                                 ".", "example_app", config.memory_mb);
+}
+
+inline shared_ptr<PIMKernel> makeTestKernel(shared_ptr<MultiChannelMemorySystem> memory)
+{
+    return make_shared<PIMKernel>(memory, getConfigParam(UINT, "NUM_CHANS"), 1);
+}
+
 class basicFixture : public testing::Test
 {
   public:

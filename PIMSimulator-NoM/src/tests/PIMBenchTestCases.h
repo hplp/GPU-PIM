@@ -39,13 +39,9 @@ class PIMBenchTestCase
 
     void init()
     {
-        mem_ = make_shared<MultiChannelMemorySystem>("ini/HBM2_samsung_2M_16B_x64.ini",
-                                                    "system_hbm_64ch.ini", ".", "example_app",
-                                                    256 * 64 * 2);
-        pim_mem_ = make_shared<MultiChannelMemorySystem>("ini/HBM2_samsung_2M_16B_x64.ini",
-                                                        "system_hbm_64ch.ini", ".", "example_app",
-                                                        256 * 64 * 2);
-        kernel_ = make_shared<PIMKernel>(pim_mem_, getConfigParam(UINT, "NUM_CHANS"), 1);
+        mem_ = makeTestMemory();
+        pim_mem_ = makeTestMemory();
+        kernel_ = makeTestKernel(pim_mem_);
     }
 
     virtual ~PIMBenchTestCase()
@@ -145,14 +141,11 @@ class ConvPIMBenchTest : public PIMBenchTestCase
 
         if (is_pim_ == true)
         {
-            unsigned out_start_row = 0;
-            unsigned unused_channel_cnt = 0;
-            unsigned out_end_row = 0;
             bool use_nom = std::getenv("PIM_CONV_NOM") != nullptr;
             if (use_nom) cout << "Using Network-on-Memory (NoM) in simulation" << endl;
-            kernel_->preloadConv(&dim_data_->input_npbst_, out_start_row, unused_channel_cnt, 0, true); // TODO: Check whether allocation needs skipping
-            kernel_->executeConv(&dim_data_->weight_npbst_, &dim_data_->input_npbst_,
-                                 out_end_row, out_start_row, unused_channel_cnt, 0, use_nom);
+            // Preserve the existing benchmark boundary: inputs already resident.
+            const auto input = kernel_->loadConvTensor(dim_data_->input_npbst_, 0, true);
+            kernel_->executeConvLayer(dim_data_->weight_npbst_, input, use_nom);
             kernel_->runPIM();
             cycle = kernel_->getCycle();
         }

@@ -293,30 +293,91 @@ void PIMKernel::changeBank(pimBankType pb_type, int& ch_idx, int& ra_idx, int& b
     }
 }
 
-void PIMKernel::preloadConv(NumpyBurstType* operand, unsigned& ending_row, unsigned& unused_channels, unsigned starting_row, bool skip_allocation)
+ConvTensor PIMKernel::describeConvTensor(unsigned depth, unsigned height, unsigned width,
+                                         unsigned begin_row) const
+{
+    if (!depth || depth % 64)
+        throw std::invalid_argument("CONV requires depth divisible by 64");
+    const auto p = getConvPlacement(height, width, num_pim_chans_,
+                                     num_pim_blocks_ * num_pim_ranks_);
+    const unsigned end_row = begin_row + (depth / 64) * p.rows_per_pim;
+    if (end_row < begin_row || end_row > pim_abmr_ra_)
+        throw std::invalid_argument("CONV tensor overlaps reserved DRAM rows");
+    return {depth, height, width, begin_row, end_row, p.active_channels};
+}
+
+ConvTensor PIMKernel::loadConvTensor(NumpyBurstType& data, unsigned begin_row,
+                                     bool skip_allocation)
+{
+    if (data.bShape.size() != 3)
+        throw std::invalid_argument("CONV activation must have three packed dimensions");
+    const auto tensor = describeConvTensor(data.bShape[0] * 16, data.bShape[1],
+                                            data.bShape[2], begin_row);
+    if (!skip_allocation)
+    {
+        if (data.bData.size() != tensor.burstCount())
+            throw std::invalid_argument("CONV activation data size disagrees with shape");
+        visitConvLayout(tensor, [&](uint64_t address, size_t index) {
+            mem_->addTransaction(true, address, &data.bData[index]);
+        });
+    }
+    return tensor;
+}
+
+ConvLayerResult PIMKernel::executeConvLayer(NumpyBurstType& weights, const ConvTensor& input,
+                                            bool use_nom)
+{
+    const auto expected = describeConvTensor(input.depth, input.height, input.width, input.begin_row);
+    if (input.end_row != expected.end_row || input.active_channels != expected.active_channels)
+        throw std::invalid_argument("CONV input descriptor disagrees with physical placement");
+    if (weights.bShape.size() != 4 || weights.bShape[1] * 16 != input.depth ||
+        weights.bShape[2] != 3 || weights.bShape[3] != 3)
+        throw std::invalid_argument("CONV requires matching input depth and 3x3 weights");
+    const auto output = describeConvTensor(weights.bShape[0], input.height, input.width, input.end_row);
+    const unsigned scratch_end = output.end_row + 3 * (output.end_row - output.begin_row);
+    if (scratch_end < output.end_row || scratch_end > pim_abmr_ra_)
+        throw std::invalid_argument("CONV scratch overlaps reserved DRAM rows");
+    NumpyBurstType metadata;
+    metadata.bShape = {input.depth / 16, input.height, input.width};
+    unsigned end_row = 0;
+    executeConv(&weights, &metadata, end_row, input.end_row,
+                num_pim_chans_ - input.active_channels, input.begin_row, use_nom);
+    return {output, scratch_end};
+}
+
+void PIMKernel::readConvTensor(const ConvTensor& tensor, BurstType* destination)
+{
+    const auto expected = describeConvTensor(tensor.depth, tensor.height, tensor.width, tensor.begin_row);
+    if (!destination || tensor.end_row != expected.end_row ||
+        tensor.active_channels != expected.active_channels)
+        throw std::invalid_argument("Invalid CONV readback descriptor/destination");
+    visitConvLayout(tensor, [&](uint64_t address, size_t index) {
+        mem_->addTransaction(false, address, "output", &destination[index]);
+    });
+}
+
+void PIMKernel::preloadConv(NumpyBurstType* operand, unsigned& ending_row,
+                             unsigned& unused_channels, unsigned starting_row, bool skip_allocation)
+{
+    const auto tensor = loadConvTensor(*operand, starting_row, skip_allocation);
+    ending_row = tensor.end_row;
+    unused_channels = num_pim_chans_ - tensor.active_channels;
+}
+
+void PIMKernel::visitConvLayout(const ConvTensor& tensor,
+                                const std::function<void(uint64_t, size_t)>& visit)
 {
     int ch_idx = 0, ra_idx = 0, bg_idx = 0, bank_idx = 0;
-    unsigned row = starting_row, col = 0, starting_col = 0;
+    unsigned starting_row = tensor.begin_row, starting_col = 0;
+    unsigned row = starting_row, col = 0;
     uint64_t addr;
-
-    const auto placement = getConvPlacement(operand->bShape[1], operand->bShape[2],
-                                            num_pim_chans_, num_pim_blocks_ * num_pim_ranks_);
-    int z_count = operand->bShape[0] / 4;
-    if (operand->bShape[0] % 4 || z_count <= 0)
-        throw std::invalid_argument("CONV placement requires depth divisible by 64");
-    int z_per_pim = z_count;
-    int y_per_pim = placement.rows_per_pim;
-    int allo_per_pim = z_per_pim * y_per_pim;
-    unused_channels = num_pim_chans_ - placement.active_channels;
-    ending_row = starting_row + allo_per_pim;
-
-    if (skip_allocation) return;
-
-    for (int x = 0; x < operand->bShape[2]; x += 28)
+    int z_count = tensor.depth / 64;
+    int y_per_pim = (tensor.end_row - tensor.begin_row) / z_count;
+    for (int x = 0; x < tensor.width; x += 28)
     {
         int y1 = 0, y2 = 0; // TODO: Need extra code to support more than 4 bank groups
         int y = 0;
-        while (y2 < operand->bShape[1])
+        while (y2 < tensor.height)
         {   
             for (int z = 0; z < z_count; z += 1)
             {
@@ -324,7 +385,7 @@ void PIMKernel::preloadConv(NumpyBurstType* operand, unsigned& ending_row, unsig
 
                 for (int i = 0; i < 4; i++)
                 {
-                    if (((4*z)+i) >= operand->bShape[0]) break;
+                    if (((4*z)+i) >= (tensor.depth / 16)) break;
                     bool is_odd = (i < 2) ? false : true;
                     int col_shift = (bg_idx < 2) ? 0 : 14;
 
@@ -333,25 +394,13 @@ void PIMKernel::preloadConv(NumpyBurstType* operand, unsigned& ending_row, unsig
                         col = (i % 2) * 16 + j + 1;
                         addr = pim_addr_mgr_->addrGenSafe(ch_idx, ra_idx, bg_idx + is_odd, bank_idx,
                                                         row, col);
-                        mem_->addTransaction(true, addr, &operand->getBurst((4*z) + i, y, x + col_shift + j));
+                        visit(addr, size_t(4*z + i) * tensor.height * tensor.width +
+                                    y * tensor.width + x + col_shift + j);
 
                     }
                 }
                 row++;
-                if(((z % z_per_pim) == (z_per_pim - 1)) && (y_per_pim == 1))
-                {
-                    changeBank(pimBankType::EVEN_BANK, ch_idx, ra_idx, bg_idx, bank_idx,
-                                            starting_row, starting_col, row, col);
-                    row = starting_row;
-                }
-                if (((((z + 1) / z_per_pim) % 4) == 0) && (bg_idx == 2))
-                {
-                    z -= (z_per_pim * 4);
-                } 
-                else if ((((z + 1) / z_per_pim) == 8) && (bg_idx == 0))
-                {
-                    y2++;
-                } 
+
             }
              
             if (bg_idx < 2) y1++;
@@ -365,7 +414,6 @@ void PIMKernel::preloadConv(NumpyBurstType* operand, unsigned& ending_row, unsig
             }
         }
     }
-    return;
 }
 
 void PIMKernel::preloadGemv(NumpyBurstType* operand, unsigned starting_row, unsigned starting_col)
@@ -477,6 +525,26 @@ void PIMKernel::issueNomHaloTransfers(unsigned in_starting_row, unsigned in_endi
     parkOut();
 }
 
+// Read all sources before writing any destination: transfers may overlap.
+// Buffers belong to the caller and must survive the pending writes.
+void PIMKernel::executeTransfers(const vector<Transfers>& transfers,
+                                  vector<BurstType>& buffers,
+                                  const vector<uint64_t>& zero_addresses,
+                                  unsigned active_channels, const string& read_tag,
+                                  const string& write_tag, const string& zero_tag)
+{
+    buffers.resize(transfers.size());
+    for (size_t i = 0; i < transfers.size(); ++i)
+        mem_->addTransaction(false, transfers[i].read_addr, read_tag, &buffers[i]);
+    addBarrier(active_channels);
+    runPIM();
+    for (size_t i = 0; i < transfers.size(); ++i)
+        mem_->addTransaction(true, transfers[i].write_addr, write_tag, &buffers[i]);
+    for (uint64_t address : zero_addresses)
+        mem_->addTransaction(true, address, zero_tag, &zero_bst_);
+    addBarrier(active_channels);
+}
+
 void PIMKernel::issueConvHaloFills(unsigned in_starting_row, unsigned in_ending_row,
                                    int channel_shift, int num_channels_per_row,
                                    unsigned num_working_channels, bool use_nom)
@@ -550,29 +618,10 @@ void PIMKernel::issueConvHaloFills(unsigned in_starting_row, unsigned in_ending_
     if (use_nom)
         issueNomHaloTransfers(in_starting_row, in_ending_row, num_working_channels);
 
-    halo_transfer_data_.resize(halo_transfers_.size());
-
-    for (size_t t = 0; t < halo_transfers_.size(); t++)
-    {
-        mem_->addTransaction(false, halo_transfers_[t].read_addr,
-                             use_nom ? "HALO_FILL_READ_CHANNEL_BOUNDARY" : "HALO_FILL_READ",
-                             &halo_transfer_data_[t]);
-    }
-
-    addBarrier(num_working_channels);
-    runPIM();
-
-    for (size_t t = 0; t < halo_transfers_.size(); t++)
-    {
-        mem_->addTransaction(true, halo_transfers_[t].write_addr,
-                             use_nom ? "HALO_FILL_WRITE_CHANNEL_BOUNDARY" : "HALO_FILL_WRITE",
-                             &halo_transfer_data_[t]);
-    }
-
-    for (uint64_t write_addr : halo_zero_addrs)
-        mem_->addTransaction(true, write_addr, "HALO_FILL_ZERO", &zero_bst_);
-
-    addBarrier(num_working_channels);
+    executeTransfers(halo_transfers_, halo_transfer_data_, halo_zero_addrs, num_working_channels,
+                     use_nom ? "HALO_FILL_READ_CHANNEL_BOUNDARY" : "HALO_FILL_READ",
+                     use_nom ? "HALO_FILL_WRITE_CHANNEL_BOUNDARY" : "HALO_FILL_WRITE",
+                     "HALO_FILL_ZERO");
 }
 
 void PIMKernel::issueNomAlignTransfers(unsigned base_partial_row, int y_per_pim, int iter_count,
@@ -714,34 +763,10 @@ void PIMKernel::issueConvAlignTransfers(unsigned in_ending_row, int output_rows_
     if (use_nom)
         issueNomAlignTransfers(base_partial_row, y_per_pim, iter_count, num_working_channels);
 
-    align_transfer_data_.resize(align_transfers_.size());
-
-    for (size_t t = 0; t < align_transfers_.size(); t++)
-    {
-        mem_->addTransaction(false, align_transfers_[t].read_addr,
-                             use_nom ? "ALIGN_PARTIAL_RESULTS_READ_CHANNEL_BOUNDARY"
-                                     : "ALIGN_PARTIAL_RESULTS_READ",
-                             &align_transfer_data_[t]);
-    }
-
-    addBarrier(num_working_channels);
-    runPIM();
-
-    for (size_t t = 0; t < align_transfers_.size(); t++)
-    {
-        mem_->addTransaction(true, align_transfers_[t].write_addr,
-                             use_nom ? "ALIGN_PARTIAL_RESULTS_WRITE_CHANNEL_BOUNDARY"
-                                     : "ALIGN_PARTIAL_RESULTS_WRITE",
-                             &align_transfer_data_[t]);
-    }
-
-    for (uint64_t write_addr : zero_write_addrs_)
-    {
-        // null_bst_ gets overwritten by reads
-        mem_->addTransaction(true, write_addr, "ALIGN_PARTIAL_RESULTS_ZERO", &zero_bst_);
-    }
-
-    addBarrier(num_working_channels);
+    executeTransfers(align_transfers_, align_transfer_data_, zero_write_addrs_, num_working_channels,
+                     use_nom ? "ALIGN_PARTIAL_RESULTS_READ_CHANNEL_BOUNDARY" : "ALIGN_PARTIAL_RESULTS_READ",
+                     use_nom ? "ALIGN_PARTIAL_RESULTS_WRITE_CHANNEL_BOUNDARY" : "ALIGN_PARTIAL_RESULTS_WRITE",
+                     "ALIGN_PARTIAL_RESULTS_ZERO");
 }
 
 void PIMKernel::executeConv(NumpyBurstType* w_data, NumpyBurstType* i_data, unsigned& out_ending_row,
@@ -1081,95 +1106,16 @@ void PIMKernel::readResult(BurstType* resultBst, pimBankType pb_type, int output
     }
 }
 
-void PIMKernel::readResultConv(BurstType* resultBst, NumpyBurstType* result, unsigned starting_row, 
-                               unsigned ending_row, unsigned unused_channels) // TODO: Combine with preloadConv, remove ending_row
+void PIMKernel::readResultConv(BurstType* resultBst, NumpyBurstType* result,
+                               unsigned starting_row, unsigned ending_row, unsigned unused_channels)
 {
-    int ch_idx = 0, ra_idx = 0, bg_idx = 0, bank_idx = 0;
-    unsigned row = starting_row, col = 0, starting_col = 0;
-    uint64_t addr;
-
-    unsigned num_working_channels = num_pim_chans_ - unused_channels;
-
-    int z_count = result->bShape[0] / 4; //TODO: Check whether ceil is needed
-    const auto placement = getConvPlacement(result->bShape[1], result->bShape[2],
-                                            num_pim_chans_, num_pim_blocks_ * num_pim_ranks_);
-    if (placement.active_channels != num_working_channels)
-        throw std::invalid_argument("CONV active channels disagree with placement");
-    int z_per_pim = z_count;
-    int y_per_pim = placement.rows_per_pim;
-
-    for (int x = 0; x < result->bShape[2]; x += 28)
-    {
-        int y1 = 0, y2 = 0; // TODO: Need extra code to support more than 4 bank groups
-        int y = 0;
-        while (y2 < result->bShape[1])
-        {   
-            for (int z = 0; z < z_count; z += 1)
-            {
-                y = (bg_idx < 2) ? y1 : y2;
-
-                for (int i = 0; i < 4; i++)
-                {
-                    if (((4*z)+i) >= result->bShape[0]) break;
-                    bool is_odd = (i < 2) ? false : true;
-                    int col_shift = (bg_idx < 2) ? 0 : 14;
-
-                    for (int j = 0; j < 14; j++)
-                    {
-                        col = (i % 2) * 16 + j + 1;
-                        addr = pim_addr_mgr_->addrGenSafe(ch_idx, ra_idx, bg_idx + is_odd, bank_idx,
-                                                        row, col);
-
-                        int out_idx =
-                            ((4*z) + i) * result->bShape[1] * result->bShape[2] +
-                            y * result->bShape[2] +
-                            (x + col_shift + j);
-
-                        if (out_idx < 0 || out_idx >= result->bData.size())
-                        {
-                            std::cerr << "readResultConv OOB: "
-                                    << "out_idx=" << out_idx
-                                    << " size=" << result->bData.size()
-                                    << " z=" << z << " i=" << i
-                                    << " y=" << y
-                                    << " x=" << x
-                                    << " col_shift=" << col_shift
-                                    << " j=" << j
-                                    << std::endl;
-                            exit(-1);
-                        }
-                        mem_->addTransaction(false, addr, "output", &resultBst[out_idx]);
-
-                    }
-                }
-                row++;
-                if(((z % z_per_pim) == (z_per_pim - 1)) && (y_per_pim == 1))
-                {
-                    changeBank(pimBankType::EVEN_BANK, ch_idx, ra_idx, bg_idx, bank_idx,
-                                            starting_row, starting_col, row, col);
-                    row = starting_row;
-                }
-                if (((((z + 1) / z_per_pim) % 4) == 0) && (bg_idx == 2))
-                {
-                    z -= (z_per_pim * 4);
-                } 
-                else if ((((z + 1) / z_per_pim) == 8) && (bg_idx == 0))
-                {
-                    y2++;
-                } 
-            }
-             
-            if (bg_idx < 2) y1++;
-            else y2++;
-
-            if(((y % y_per_pim) == (y_per_pim - 1)) && (y_per_pim != 1))
-            {
-                changeBank(pimBankType::EVEN_BANK, ch_idx, ra_idx, bg_idx, bank_idx,
-                                        starting_row, starting_col, row, col);
-                row = starting_row;
-            }
-        }
-    }
+    if (result->bShape.size() != 3)
+        throw std::invalid_argument("CONV result must have three packed dimensions");
+    const auto tensor = describeConvTensor(result->bShape[0] * 16, result->bShape[1],
+                                            result->bShape[2], starting_row);
+    if (tensor.end_row != ending_row || tensor.active_channels != num_pim_chans_ - unused_channels)
+        throw std::invalid_argument("CONV result row/channel allocation disagrees with shape");
+    readConvTensor(tensor, resultBst);
 }
 
 void PIMKernel::executeEltwise(int dim, pimBankType pb_type, KernelType ktype, int input0_row,

@@ -119,16 +119,12 @@ class PIMKernelFixture : public testing::Test
         {
             case KernelType::CONV:
             {
-                unsigned out_start_row = 0;
-                unsigned unused_channel_cnt = 0;
-                unsigned out_end_row = 0;
                 bool use_nom = std::getenv("PIM_CONV_NOM") != nullptr;
                 if (use_nom) cout << "Using Network-on-Memory (NoM) in simulation" << endl;
-                kernel->preloadConv(&dim_data->input_npbst_, out_start_row, unused_channel_cnt);
-                kernel->executeConv(&dim_data->weight_npbst_, &dim_data->input_npbst_,
-                                     out_end_row, out_start_row, unused_channel_cnt, 0, use_nom);
-                result = new BurstType[dim_data->output_height_ * dim_data->output_width_ * dim_data->output_depth_ / 16];
-                kernel->readResultConv(result, &dim_data->output_npbst_, out_start_row, out_end_row, unused_channel_cnt);
+                const auto input = kernel->loadConvTensor(dim_data->input_npbst_);
+                const auto layer = kernel->executeConvLayer(dim_data->weight_npbst_, input, use_nom);
+                result = new BurstType[layer.output.burstCount()];
+                kernel->readConvTensor(layer.output, result);
                 break;
             }
             case KernelType::GEMV:
@@ -144,30 +140,17 @@ class PIMKernelFixture : public testing::Test
             }
             case KernelType::ADD:
             case KernelType::MUL:
+            case KernelType::RELU:
             {
-                int input_row0 = 0;
-                int input_row1 = 128;
-                int result_row = 256;
+                const int input_row0 = 0, input_row1 = 128, result_row = 256;
                 kernel->preloadNoReplacement(&dim_data->input_npbst_, input_row0, 0);
-                kernel->preloadNoReplacement(&dim_data->input1_npbst_, input_row1, 0);
+                if (kn_type != KernelType::RELU)
+                    kernel->preloadNoReplacement(&dim_data->input1_npbst_, input_row1, 0);
                 kernel->executeEltwise(dim_data->dimTobShape(dim_data->output_dim_),
                                        pimBankType::ALL_BANK, kn_type, input_row0, result_row,
                                        input_row1);
                 result = new BurstType[dim_data->output_dim_];
-                kernel->readData(result, dim_data->dimTobShape(dim_data->output_dim_), result_row,
-                                 0);
-                break;
-            }
-            case KernelType::RELU:
-            {
-                int input_row0 = 0;
-                int result_row = 256;
-                kernel->preloadNoReplacement(&dim_data->input_npbst_, input_row0, 0);
-                kernel->executeEltwise(dim_data->dimTobShape(dim_data->output_dim_),
-                                       pimBankType::ALL_BANK, kn_type, input_row0, result_row);
-                result = new BurstType[dim_data->output_dim_];
-                kernel->readData(result, dim_data->dimTobShape(dim_data->output_dim_), result_row,
-                                 0);
+                kernel->readData(result, dim_data->dimTobShape(dim_data->output_dim_), result_row, 0);
                 break;
             }
             case KernelType::GEMVTREE:
@@ -219,14 +202,7 @@ class PIMKernelFixture : public testing::Test
 
     shared_ptr<PIMKernel> make_pim_kernel()
     {
-        shared_ptr<MultiChannelMemorySystem> mem = make_shared<MultiChannelMemorySystem>(
-            "ini/HBM2_samsung_2M_16B_x64.ini", "system_hbm_64ch.ini", ".", "example_app",
-            256 * 64 * 2);
-        int numPIMChan = 64;
-        int numPIMRank = 1;
-        shared_ptr<PIMKernel> kernel = make_shared<PIMKernel>(mem, numPIMChan, numPIMRank);
-
-        return kernel;
+        return makeTestKernel(makeTestMemory());
     }
 
     /* result data */

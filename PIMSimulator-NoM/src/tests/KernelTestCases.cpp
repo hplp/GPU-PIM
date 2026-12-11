@@ -186,3 +186,97 @@ TEST_F(PIMKernelFixture, relu)
     delete[] result_;
     delete dim_data;
 }
+#ifndef NO_STORAGE
+namespace
+{
+NumpyBurstType makeBlockTestActivation(unsigned depth, unsigned height, unsigned width)
+{
+    NumpyBurstType data;
+    data.shape = {depth, height, width};
+    data.bShape = {depth / 16, height, width};
+    data.bData.resize(size_t(depth / 16) * height * width);
+    for (unsigned c = 0; c < depth; ++c)
+        for (unsigned y = 0; y < height; ++y)
+            for (unsigned x = 0; x < width; ++x)
+                data.getBurst(c / 16, y, x).fp16Data_[c % 16] =
+                    fp16((int((c + 3 * y + x) % 9) - 4) * 0.125f);
+    return data;
+}
+
+NumpyBurstType makeBlockTestWeights(unsigned input_depth, unsigned output_depth)
+{
+    NumpyBurstType weights;
+    weights.shape = {output_depth, input_depth, 3, 3};
+    weights.bShape = {output_depth, input_depth / 16, 3, 3};
+    weights.bData.resize(size_t(output_depth) * (input_depth / 16) * 9);
+    // Sparse channel permutation plus a spatial stencil exercises halos,
+    // alignment, and output-channel groups while keeping sums exactly FP16.
+    for (unsigned c = 0; c < output_depth; ++c)
+        for (unsigned ky = 0; ky < 3; ++ky)
+            for (unsigned kx = 0; kx < 3; ++kx)
+            {
+                unsigned ic = (c + 17) % input_depth;
+                weights.getBurst(c, ic / 16, ky, kx).fp16Data_[ic % 16] = fp16(1);
+            }
+    return weights;
+}
+
+NumpyBurstType referenceBlockTestLayer(NumpyBurstType& input, unsigned output_depth)
+{
+    const unsigned height = input.bShape[1], width = input.bShape[2];
+    const unsigned input_depth = input.bShape[0] * 16;
+    auto output = makeBlockTestActivation(output_depth, height, width);
+    for (unsigned c = 0; c < output_depth; ++c)
+        for (unsigned y = 0; y < height; ++y)
+            for (unsigned x = 0; x < width; ++x)
+            {
+                float sum = 0;
+                unsigned ic = (c + 17) % input_depth;
+                for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx)
+                    {
+                        int yy = int(y) + dy, xx = int(x) + dx;
+                        if (yy >= 0 && yy < int(height) && xx >= 0 && xx < int(width))
+                            sum += float(input.getBurst(ic / 16, yy, xx).fp16Data_[ic % 16]);
+                    }
+                output.getBurst(c / 16, y, x).fp16Data_[c % 16] = fp16(std::max(0.0f, sum));
+            }
+    return output;
+}
+}
+
+TEST(PIMConvComposition, ResidentLayersAndNonzeroBase)
+{
+    auto kernel = makeTestKernel(makeTestMemory());
+    auto input_data = makeBlockTestActivation(64, 8, 56);
+    auto weights1 = makeBlockTestWeights(64, 128);
+    auto weights2 = makeBlockTestWeights(128, 64);
+    auto reference1 = referenceBlockTestLayer(input_data, 128);
+    auto reference2 = referenceBlockTestLayer(reference1, 64);
+
+    const auto input = kernel->loadConvTensor(input_data, 11);
+    const auto first = kernel->executeConvLayer(weights1, input, false);
+    vector<BurstType> actual1(first.output.burstCount());
+    // No intermediate read/reload: the next layer consumes the resident descriptor.
+    const auto second = kernel->executeConvLayer(weights2, first.output, false);
+    vector<BurstType> actual2(second.output.burstCount());
+    kernel->readConvTensor(first.output, actual1.data());
+    kernel->readConvTensor(second.output, actual2.data());
+    kernel->runPIM();
+
+    EXPECT_EQ(first.output.begin_row, input.end_row);
+    EXPECT_EQ(second.output.begin_row, first.output.end_row);
+    for (size_t i = 0; i < actual1.size(); ++i)
+        for (unsigned lane = 0; lane < 16; ++lane)
+            ASSERT_EQ(actual1[i].u16Data_[lane], reference1.bData[i].u16Data_[lane])
+                << "first layer burst=" << i << " lane=" << lane;
+    for (size_t i = 0; i < actual2.size(); ++i)
+        for (unsigned lane = 0; lane < 16; ++lane)
+            ASSERT_EQ(actual2[i].u16Data_[lane], reference2.bData[i].u16Data_[lane])
+                << "second layer burst=" << i << " lane=" << lane;
+
+    auto invalid = first.output;
+    ++invalid.end_row;
+    EXPECT_THROW(kernel->executeConvLayer(weights2, invalid), std::invalid_argument);
+}
+#endif

@@ -109,6 +109,48 @@ These counts apply to the supplied depths, which are multiples of 64. Complete
 channel stripes can leave more than one or two channels idle. Spare-channel
 batch scheduling and throughput normalization are not implemented by this change.
 
+### Reusing kernels across layers
+
+`PIMKernel` exposes a resident convolution tensor descriptor (`ConvTensor`) with
+logical dimensions, a half-open DRAM row interval, and active-channel count.
+Single-layer tests and the convolution benchmark share these entry points:
+
+```cpp
+auto input = kernel->loadConvTensor(input_data, /*begin_row=*/0);
+auto first = kernel->executeConvLayer(weights1, input, /*use_nom=*/false);
+auto second = kernel->executeConvLayer(weights2, first.output, /*use_nom=*/false);
+std::vector<BurstType> output(second.output.burstCount());
+kernel->readConvTensor(second.output, output.data());
+kernel->runPIM();
+```
+
+Each convolution still includes its existing final-writeback ReLU. These methods
+support the existing 3×3, same-size convolution mapping with depths divisible by
+64; they do not implement pooling or general graph execution. Preload and
+readback use one physical-layout traversal. Conventional halo and alignment
+copies share one buffered transfer executor, preserving read-before-write order.
+
+Descriptors carry no host activation data. Weights, uploaded input data, and
+readback buffers must remain alive until their queued transactions have drained.
+`executeConvLayer` performs the existing internal synchronization but does not
+promise that its final writes have drained when it returns; a subsequent layer
+uses the same ordered transaction stream. Call `runPIM()` before examining host
+results or reusing host buffers. `loadConvTensor(..., true)` describes already
+resident input without issuing preload writes, preserving the legacy benchmark
+timing boundary.
+
+Outputs start immediately after their input allocation. `ConvLayerResult` also
+reports `scratch_end_row`; rows from `output.end_row` to that bound are temporary.
+A following layer may reuse that scratch. This is suitable for a sequential
+block, but callers must keep other live tensors outside those allocations.
+Reserved-row bounds are checked; automatic allocation for branches/residuals is
+not provided. Legacy convolution entry points remain available.
+
+Functional and benchmark fixtures use the common `makeTestMemory` /
+`makeTestKernel` helpers in `TestCases.h`; `PIMTestConfig` selects the device and
+system configuration. The kernel channel count comes from the loaded simulator
+configuration rather than a functional-fixture constant.
+
 ## Building and running
 
 Run all commands below from **`PIMSimulator-NoM`**, not the enclosing gem5 repository:
