@@ -72,6 +72,30 @@ TEST(PIMProjectBench, conv)
     std::cout << "PIM_PROJECT_CONV_CYCLES=" << cycles << std::endl;
 }
 
+TEST(PIMProjectBench, maxpool)
+{
+#ifndef NO_STORAGE
+    FAIL() << "Project pooling performance simulation requires NO_STORAGE=1";
+    return;
+#endif
+    ASSERT_EQ(std::getenv("PIM_CONV_NOM"), nullptr) << "Project benchmark must run without NoM";
+    const auto depth = getEnvUnsigned("PIM_POOL_D", 64);
+    const auto height = getEnvUnsigned("PIM_POOL_H", 224);
+    const auto width = getEnvUnsigned("PIM_POOL_W", 224);
+    const auto base = getEnvUnsigned("PIM_POOL_INPUT_ROW", 7);
+    auto kernel = makeTestKernel(makeTestMemory());
+    const auto input = kernel->describeConvTensor(depth, height, width, base);
+    const auto output = kernel->executeMaxPool(input);
+    kernel->runPIM();
+    const auto cycles = kernel->getCycle();
+    ASSERT_GT(cycles, 0u);
+    RecordProperty("pim_cycles", std::to_string(cycles));
+    RecordProperty("input_vector_reads_derived", std::to_string(input.burstCount()));
+    RecordProperty("output_vector_writes_derived", std::to_string(output.burstCount()));
+    RecordProperty("max_vector_ops_derived", std::to_string(3 * output.burstCount()));
+    std::cout << "PIM_PROJECT_MAXPOOL_CYCLES=" << cycles << std::endl;
+}
+
 TEST_F(PIMBenchFixture, gemv)
 {
     setPIMBenchTestCase(KernelType::GEMV, 4096, 4096);  // (KernelType, out_vec, in_vec)

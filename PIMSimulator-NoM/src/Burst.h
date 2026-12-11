@@ -533,6 +533,8 @@ struct NumpyBurstType
     void loadFp16Act(string filename)
     {
         npy::LoadArrayFromNumpy(filename, shape, u16Data);
+        if (shape.size() != 3 || !shape[0] || !shape[1] || !shape[2])
+            throw std::invalid_argument("FP16 activation files require a nonempty CHW shape");
         loadTobShapeCustom(0, (double)16);
         for (int z = 0; z < shape[0]; z += 16)
         {

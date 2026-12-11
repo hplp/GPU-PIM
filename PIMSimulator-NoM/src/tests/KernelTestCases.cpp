@@ -17,6 +17,8 @@
 
 #include "gtest/gtest.h"
 #include "tests/PIMKernel.h"
+#include "tests/PIMCmdGen.h"
+#include "PIMRank.h"
 
 /*
  * PIMKernelTest:
@@ -297,3 +299,349 @@ TEST(PIMConvComposition, ResidentLayersAndNonzeroBase)
     EXPECT_THROW(kernel->executeConvLayer(weights2, invalid), std::invalid_argument);
 }
 #endif
+
+#ifndef NO_STORAGE
+namespace
+{
+NumpyBurstType makePoolTestActivation(unsigned depth, unsigned height, unsigned width)
+{
+    auto input = makeBlockTestActivation(depth, height, width);
+    for (unsigned c = 0; c < depth; ++c)
+        for (unsigned y = 0; y < height; ++y)
+            for (unsigned x = 0; x < width; ++x)
+            {
+                const unsigned winner = (c + y / 2 + 3 * (x / 2)) % 5;
+                const unsigned corner = 2 * (y % 2) + x % 2;
+                const float base = (int((c * 17 + (y / 2) * 13 + (x / 2) * 7) % 97) - 64) * 0.25f;
+                const float value = winner == 4 ? base :
+                                    (corner == winner ? base + 4 : base - (corner + 1) * 0.25f);
+                input.getBurst(c / 16, y, x).fp16Data_[c % 16] = fp16(value);
+            }
+    return input;
+}
+
+vector<BurstType> referencePool(NumpyBurstType& input)
+{
+    const unsigned height = input.bShape[1], width = input.bShape[2];
+    vector<BurstType> result(input.bData.size() / 4);
+    for (unsigned chunk = 0; chunk < input.bShape[0]; ++chunk)
+        for (unsigned y = 0; y < height; y += 2)
+            for (unsigned x = 0; x < width; x += 2)
+                for (unsigned lane = 0; lane < 16; ++lane)
+                {
+                    fp16 maximum = input.getBurst(chunk, y, x).fp16Data_[lane];
+                    for (unsigned dy = 0; dy < 2; ++dy)
+                        for (unsigned dx = 0; dx < 2; ++dx)
+                            maximum = std::max(maximum, input.getBurst(chunk, y + dy, x + dx).fp16Data_[lane]);
+                    result[size_t(chunk) * (height / 2) * (width / 2) +
+                           (y / 2) * (width / 2) + x / 2].fp16Data_[lane] = maximum;
+                }
+    return result;
+}
+
+void checkPoolData(NumpyBurstType& data, const vector<BurstType>& reference,
+                   unsigned base, unsigned destination_row = UINT32_MAX)
+{
+    ASSERT_EQ(data.shape.size(), 3u);
+    const unsigned depth = data.shape[0], height = data.shape[1], width = data.shape[2];
+    auto kernel = makeTestKernel(makeTestMemory());
+    // Validate the actual channel count, rather than a padded burst count.
+    kernel->describeConvTensor(depth, height, width, base);
+    ASSERT_EQ(reference.size(), data.bData.size() / 4);
+    const auto input = kernel->loadConvTensor(data, base);
+    BurstType poison;
+    poison.set(fp16(1000));
+    for (unsigned row = input.begin_row; row < input.end_row; ++row)
+        for (int parity = 0; parity < 2; ++parity)
+            for (unsigned col : {0u, 15u, 16u, 31u})
+                kernel->addTransactionAll(true, parity, 0, row, col, "TEST_POISON_HALOS",
+                                           &poison, false, 1, input.active_channels);
+    const auto output = kernel->executeMaxPool(input, destination_row);
+    vector<BurstType> actual(output.burstCount());
+    vector<BurstType> unchanged(data.bData.size());
+    kernel->readMaxPool(output, actual.data());
+    kernel->readConvTensor(input, unchanged.data());
+    kernel->runPIM();
+    ASSERT_EQ(output.height(), height / 2);
+    ASSERT_EQ(output.width(), width / 2);
+    ASSERT_EQ(output.end_row - output.begin_row, (input.end_row - input.begin_row) / 2);
+    for (size_t i = 0; i < actual.size(); ++i)
+        for (unsigned lane = 0; lane < 16; ++lane)
+            ASSERT_EQ(actual[i].u16Data_[lane], reference[i].u16Data_[lane])
+                << "pool burst=" << i << " lane=" << lane;
+    for (size_t i = 0; i < unchanged.size(); ++i)
+        for (unsigned lane = 0; lane < 16; ++lane)
+            ASSERT_EQ(unchanged[i].u16Data_[lane], data.bData[i].u16Data_[lane])
+                << "pool overwrote input burst=" << i << " lane=" << lane;
+    testStats.IncNumPassed(actual.size() * 16);
+    EXPECT_THROW(kernel->describeMaxPool(input, input.begin_row), std::invalid_argument);
+    EXPECT_THROW(kernel->describeMaxPool(input, UINT32_MAX - 1), std::invalid_argument);
+    EXPECT_THROW(kernel->describeMaxPool(input, 1u << 13), std::invalid_argument);
+}
+
+void checkStandalonePool(unsigned depth, unsigned height, unsigned width, unsigned base,
+                         unsigned destination_row = UINT32_MAX)
+{
+    auto data = makePoolTestActivation(depth, height, width);
+    auto reference = referencePool(data);
+    checkPoolData(data, reference, base, destination_row);
+}
+}
+#endif
+
+TEST_F(PIMKernelFixture, maxpool)
+{
+    testStatsClear();
+#ifdef NO_STORAGE
+    FAIL() << "Functional max pooling requires NO_STORAGE=0";
+#else
+    const char* override_dir = std::getenv("PIM_POOL_DATA_DIR");
+    const string directory = override_dir ? override_dir : "data/maxpool";
+    NumpyBurstType input, expected;
+    for (const auto& name : {"input.npy", "output.npy"})
+    {
+        std::ifstream file(directory + "/" + name, std::ios::binary);
+        ASSERT_TRUE(file.good()) << "Missing " << directory << "/" << name
+            << "; generate data with: python3 data/maxpool/gen_maxpool.py";
+    }
+    input.loadFp16Act(directory + "/input.npy");
+    expected.loadFp16Act(directory + "/output.npy");
+    ASSERT_EQ(expected.shape, (vector<unsigned long>{input.shape[0], input.shape[1] / 2, input.shape[2] / 2}))
+        << "Pooling reference must have shape C x H/2 x W/2";
+    std::cout << "MaxPool input: " << input.shape[0] << "x" << input.shape[1] << "x" << input.shape[2]
+              << "; reference directory: " << directory << std::endl;
+    checkPoolData(input, expected.bData, 7);
+#endif
+}
+
+#ifndef NO_STORAGE
+TEST(PIMMaxPool, ChannelGroupsAndBoundaries)
+{
+    for (unsigned depth : {64u, 128u, 256u, 512u})
+    {
+        SCOPED_TRACE(depth);
+        checkStandalonePool(depth, 8, 56, 11);
+    }
+    checkStandalonePool(128, 8, 28, 19, 3); // Explicit disjoint destination before input.
+}
+
+TEST(PIMMaxPool, ConsumesResidentConvolutionOutput)
+{
+    auto kernel = makeTestKernel(makeTestMemory());
+    auto input_data = makeBlockTestActivation(64, 8, 56);
+    auto weights = makeBlockTestWeights(64, 128);
+    auto conv_reference = referenceBlockTestLayer(input_data, 128);
+    auto reference = referencePool(conv_reference);
+    const auto input = kernel->loadConvTensor(input_data, 13);
+    const auto conv = kernel->executeConvLayer(weights, input, false);
+    const auto output = kernel->executeMaxPool(conv.output);
+    vector<BurstType> actual(output.burstCount());
+    kernel->readMaxPool(output, actual.data());
+    kernel->runPIM();
+    for (size_t i = 0; i < actual.size(); ++i)
+        for (unsigned lane = 0; lane < 16; ++lane)
+            ASSERT_EQ(actual[i].u16Data_[lane], reference[i].u16Data_[lane])
+                << "conv->pool burst=" << i << " lane=" << lane;
+}
+#endif
+
+TEST(MaxPoolInstructionTest, EncodingAndColumnModes)
+{
+    EXPECT_EQ(static_cast<unsigned>(PIMCmdType::MAX), 7u);
+    EXPECT_EQ(static_cast<unsigned>(PIMCmdType::MOV), 8u);
+    EXPECT_EQ(static_cast<unsigned>(PIMCmdType::JUMP), 14u);
+    auto program = getMaxPoolCmds(8);
+    ASSERT_EQ(program.size(), 18u);
+    for (const auto& command : program)
+    {
+        PIMCmd decoded;
+        decoded.fromInt(command.toInt());
+        EXPECT_EQ(decoded.toInt(), command.toInt());
+        EXPECT_EQ(decoded.indexMode_, command.indexMode_);
+    }
+    for (unsigned segment = 0; segment < 2; ++segment)
+    {
+        for (unsigned pair = 0; pair < 8; ++pair)
+            for (unsigned dx = 0; dx < 2; ++dx)
+                EXPECT_EQ(PIMCmd::columnGrfIndex(16 * segment + 2 * pair + dx,
+                                                  PIMIndexMode::PAIR_EVEN), 8 * segment + pair);
+        for (unsigned pair = 0; pair < 7; ++pair)
+            for (unsigned dx = 0; dx < 2; ++dx)
+                EXPECT_EQ(PIMCmd::columnGrfIndex(1 + 16 * segment + 2 * pair + dx,
+                                                  PIMIndexMode::PAIR_ODD), 8 * segment + pair + 1);
+        for (unsigned slot = 0; slot < 8; ++slot)
+            EXPECT_EQ(PIMCmd::columnGrfIndex(16 * segment + slot, PIMIndexMode::SEGMENTED),
+                      8 * segment + slot);
+    }
+    for (unsigned boundary : {0u, 15u, 16u, 31u, 32u})
+        EXPECT_THROW(PIMCmd::columnGrfIndex(boundary, PIMIndexMode::PAIR_ODD), std::invalid_argument);
+    for (unsigned column : {8u, 15u, 24u, 31u, 32u})
+        EXPECT_THROW(PIMCmd::columnGrfIndex(column, PIMIndexMode::SEGMENTED), std::invalid_argument);
+    EXPECT_THROW(PIMCmd::columnGrfIndex(32, PIMIndexMode::PAIR_EVEN), std::invalid_argument);
+    PIMCmd reused;
+    reused.fromInt(program[0].toInt());
+    reused.fromInt(PIMCmd(PIMCmdType::NOP, 0).toInt());
+    EXPECT_EQ(reused.indexMode_, PIMIndexMode::LEGACY);
+    for (auto mode : {PIMIndexMode::PAIR_EVEN, PIMIndexMode::PAIR_ODD, PIMIndexMode::SEGMENTED})
+    {
+        vector<PIMCmd> commands{
+            PIMCmd(PIMCmdType::MOV, PIMOpdType::GRF_B, PIMOpdType::GRF_A, 0, 0),
+            PIMCmd(PIMCmdType::FILL, PIMOpdType::GRF_A, PIMOpdType::EVEN_BANK, 13, 1),
+            PIMCmd(PIMCmdType::ADD, PIMOpdType::GRF_A, PIMOpdType::GRF_A, PIMOpdType::EVEN_BANK),
+            PIMCmd(PIMCmdType::MUL, PIMOpdType::GRF_A, PIMOpdType::GRF_A, PIMOpdType::EVEN_BANK),
+            PIMCmd(PIMCmdType::MAX, PIMOpdType::GRF_A, PIMOpdType::GRF_A, PIMOpdType::EVEN_BANK),
+            PIMCmd(PIMCmdType::FILL, PIMOpdType::EVEN_BANK, PIMOpdType::GRF_A, 13, 1)};
+        for (auto& command : commands)
+        {
+            command.indexMode_ = mode;
+            PIMCmd decoded;
+            decoded.fromInt(command.toInt());
+            EXPECT_EQ(decoded.indexMode_, mode);
+            EXPECT_EQ((command.toInt() >> 17) & 3u, static_cast<unsigned>(mode));
+            EXPECT_EQ(decoded.toInt(), command.toInt());
+            if (command.type_ == PIMCmdType::MOV || command.type_ == PIMCmdType::FILL)
+            {
+                command.isRelu_ = 1;
+                decoded.fromInt(command.toInt());
+                EXPECT_EQ((command.toInt() >> 20) & 1u, 1u);
+                EXPECT_EQ(decoded.isRelu_, 1);
+                EXPECT_EQ(decoded.indexMode_, mode);
+                EXPECT_EQ(decoded.loopCount_, command.loopCount_);
+            }
+        }
+    }
+    PIMCmd nop(PIMCmdType::NOP, 32767, 1);
+    PIMCmd decoded_nop;
+    decoded_nop.fromInt(nop.toInt());
+    EXPECT_EQ(nop.toInt(), (32767u << 13) | (1u << 12));
+    EXPECT_EQ(decoded_nop.loopCount_, 32767);
+    EXPECT_EQ(decoded_nop.indexMode_, PIMIndexMode::LEGACY);
+    nop.indexMode_ = PIMIndexMode::SEGMENTED;
+    EXPECT_THROW(nop.toInt(), std::invalid_argument);
+    PIMCmd mad(PIMCmdType::MAD, PIMOpdType::GRF_A, PIMOpdType::GRF_B,
+               PIMOpdType::EVEN_BANK, PIMOpdType::GRF_C);
+    PIMCmd decoded_mad;
+    decoded_mad.fromInt(mad.toInt());
+    EXPECT_EQ(decoded_mad.src2_, PIMOpdType::GRF_C);
+    EXPECT_EQ(decoded_mad.indexMode_, PIMIndexMode::LEGACY);
+    EXPECT_THROW(getMaxPoolCmds(0), std::invalid_argument);
+    PIMCmd invalid(PIMCmdType::MAX, PIMOpdType::GRF_A, PIMOpdType::EVEN_BANK, PIMOpdType::ODD_BANK);
+    EXPECT_THROW(invalid.toInt(), std::invalid_argument);
+}
+
+#ifndef NO_STORAGE
+TEST(MaxPoolInstructionTest, ExecutionUsesSegmentedRegisterRanges)
+{
+    auto memory = makeTestMemory();
+    auto& rank = *memory->channels[0]->ranks->at(0);
+    auto& pim = *rank.pimRank;
+    BurstType data;
+    BusPacket packet(READ, 0, 0, 9, 0, 0, &data, std::cout);
+    for (unsigned i = 0; i < 16; ++i)
+        for (unsigned lane = 0; lane < 16; ++lane)
+            pim.pimBlocks[0].grfA[i].fp16Data_[lane] = fp16(16 * i + lane);
+    for (auto mode : {PIMIndexMode::PAIR_EVEN, PIMIndexMode::PAIR_ODD, PIMIndexMode::SEGMENTED})
+        for (unsigned column = 0; column < 32; ++column)
+        {
+            unsigned local = column % 16;
+            if (mode == PIMIndexMode::PAIR_ODD && (local == 0 || local == 15)) continue;
+            if (mode == PIMIndexMode::SEGMENTED && local >= 8) continue;
+            const unsigned expected = 8 * (column / 16) +
+                (mode == PIMIndexMode::PAIR_EVEN ? local / 2 :
+                 mode == PIMIndexMode::PAIR_ODD ? (local + 1) / 2 : local);
+            for (auto& reg : pim.pimBlocks[0].grfB) reg.set(fp16(-128));
+            PIMCmd move(PIMCmdType::MOV, PIMOpdType::GRF_B, PIMOpdType::GRF_A, 0, 0);
+            move.indexMode_ = mode;
+            PIMCmd decoded;
+            decoded.fromInt(move.toInt());
+            packet.column = column;
+            pim.doPIMBlock(&packet, decoded, 0);
+            for (unsigned reg = 0; reg < 16; ++reg)
+                for (unsigned lane = 0; lane < 16; ++lane)
+                    ASSERT_EQ(float(pim.pimBlocks[0].grfB[reg].fp16Data_[lane]),
+                              reg == expected ? float(16 * reg + lane) : -128.0f)
+                        << "mode=" << int(mode) << " column=" << column;
+        }
+    PIMCmd store(PIMCmdType::FILL, PIMOpdType::EVEN_BANK, PIMOpdType::GRF_A,
+                 0, 1, 0, 0, 0, 0, 1);
+    store.indexMode_ = PIMIndexMode::SEGMENTED;
+    PIMCmd decoded;
+    decoded.fromInt(store.toInt());
+    for (unsigned segment = 0; segment < 2; ++segment)
+        for (unsigned slot = 1; slot <= 7; ++slot)
+        {
+            packet.column = 16 * segment + slot;
+            packet.busPacketType = WRITE;
+            pim.doPIMBlock(&packet, decoded, 0);
+            packet.busPacketType = READ;
+            rank.banks[0].read(&packet);
+            for (unsigned lane = 0; lane < 16; ++lane)
+                ASSERT_EQ(data.u16Data_[lane], pim.pimBlocks[0].grfA[8 * segment + slot].u16Data_[lane]);
+        }
+}
+TEST(MaxPoolInstructionTest, FillStoresRequireWriteAndRespectRelu)
+{
+    auto memory = makeTestMemory();
+    auto& rank = *memory->channels[0]->ranks->at(0);
+    auto& pim = *rank.pimRank;
+    pim.pimBlocks[0].grfA[9].set(fp16(-3));
+    BurstType data;
+    BusPacket packet(READ, 0, 17, 11, 0, 0, &data, std::cout);
+    PIMCmd store(PIMCmdType::FILL, PIMOpdType::EVEN_BANK, PIMOpdType::GRF_A,
+                 0, 1, 0, 0, 0, 1, 1);
+    store.indexMode_ = PIMIndexMode::SEGMENTED;
+    PIMCmd decoded;
+    decoded.fromInt(store.toInt());
+    EXPECT_THROW(pim.doPIMBlock(&packet, decoded, 0), std::invalid_argument);
+    packet.busPacketType = WRITE;
+    pim.doPIMBlock(&packet, decoded, 0);
+    packet.busPacketType = READ;
+    rank.banks[0].read(&packet);
+    for (unsigned lane = 0; lane < 16; ++lane)
+    {
+        EXPECT_EQ(data.u16Data_[lane], 0);
+        EXPECT_EQ(float(pim.pimBlocks[0].grfA[9].fp16Data_[lane]), -3);
+    }
+    data.set(fp16(-4));
+    rank.banks[0].write(&packet);
+    PIMCmd load(PIMCmdType::FILL, PIMOpdType::GRF_B, PIMOpdType::EVEN_BANK,
+                0, 1, 0, 0, 0, 1, 1);
+    load.indexMode_ = PIMIndexMode::SEGMENTED;
+    decoded.fromInt(load.toInt());
+    pim.doPIMBlock(&packet, decoded, 0);
+    for (unsigned lane = 0; lane < 16; ++lane)
+        EXPECT_EQ(pim.pimBlocks[0].grfB[9].u16Data_[lane], 0);
+    PIMCmd invalid(PIMCmdType::FILL, PIMOpdType::EVEN_BANK, PIMOpdType::ODD_BANK, 0, 1);
+    EXPECT_THROW(invalid.toInt(), std::invalid_argument);
+}
+
+#endif
+
+TEST(MaxPoolInstructionTest, LaneWiseMaximumNumberSemantics)
+{
+    PIMBlock block(FP16);
+    BurstType a, b, result;
+    for (unsigned i = 0; i < 16; ++i)
+    {
+        a.fp16Data_[i] = fp16(int(i) - 12);
+        b.fp16Data_[i] = fp16(5 - int(i));
+    }
+    block.maximum(result, a, b);
+    for (unsigned i = 0; i < 16; ++i)
+        EXPECT_EQ(float(result.fp16Data_[i]), std::max(float(a.fp16Data_[i]), float(b.fp16Data_[i])));
+    a.u16Data_[0] = 0x8000; b.u16Data_[0] = 0x0000;
+    a.u16Data_[1] = 0x0000; b.u16Data_[1] = 0x8000;
+    a.u16Data_[2] = 0x8000; b.u16Data_[2] = 0x8000;
+    a.u16Data_[3] = 0x7e01; b.fp16Data_[3] = fp16(-3);
+    a.fp16Data_[4] = fp16(4); b.u16Data_[4] = 0xfe01;
+    a.u16Data_[5] = 0x7e01; b.u16Data_[5] = 0xfe02;
+    a.u16Data_[6] = 0xfc00; b.u16Data_[6] = 0x7c00;
+    block.maximum(a, a, b); // In-place accumulation must preserve operand bits.
+    EXPECT_EQ(a.u16Data_[0], 0x0000);
+    EXPECT_EQ(a.u16Data_[1], 0x0000);
+    EXPECT_EQ(a.u16Data_[2], 0x8000);
+    EXPECT_EQ(float(a.fp16Data_[3]), -3);
+    EXPECT_EQ(float(a.fp16Data_[4]), 4);
+    EXPECT_EQ(a.u16Data_[5], 0x7e00);
+    EXPECT_EQ(a.u16Data_[6], 0x7c00);
+}

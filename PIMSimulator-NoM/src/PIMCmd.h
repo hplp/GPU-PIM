@@ -18,6 +18,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <stdexcept>
 
 using namespace std;
 
@@ -32,7 +33,7 @@ enum class PIMCmdType
     MACX,
     MAD,
     REDUCE,
-    REV0,
+    MAX,
     MOV,
     FILL,
     NOM1,
@@ -56,6 +57,15 @@ enum class PIMOpdType
     SRF_A
 };
 
+// Explicit column-derived indexing; LEGACY leaves existing isAuto/grfFull behavior intact.
+enum class PIMIndexMode
+{
+    LEGACY = 0,
+    PAIR_EVEN = 1, // 0,1 -> 0; ...; 16,17 -> 8
+    PAIR_ODD = 2,  // 1,2 -> 1; ...; 17,18 -> 9; boundary columns excluded
+    SEGMENTED = 3 // 0..7 -> 0..7; 16..23 -> 8..15 (writeback or register operands)
+};
+
 class PIMCmd
 {
   public:
@@ -74,6 +84,33 @@ class PIMCmd
     int isRelu_;
     int grfFull_;
     int direction_;
+    // Shared positions for FILL/MOV/ADD/MUL/MAX; major operand/control fields stay fixed.
+    static constexpr unsigned indexModeShift = 17;
+    static constexpr unsigned indexModeWidth = 2;
+    static constexpr unsigned reluShift = 20;
+    PIMIndexMode indexMode_ = PIMIndexMode::LEGACY;
+
+    static unsigned columnGrfIndex(unsigned column, PIMIndexMode mode)
+    {
+        if (column >= 32)
+            throw std::invalid_argument("Column indexing requires columns 0..31");
+        const unsigned local = column % 16;
+        const unsigned base = 8 * (column / 16);
+        switch (mode)
+        {
+            case PIMIndexMode::PAIR_EVEN:
+                return base + local / 2;
+            case PIMIndexMode::PAIR_ODD:
+                if (local >= 1 && local <= 14) return base + (local + 1) / 2;
+                break;
+            case PIMIndexMode::SEGMENTED:
+                if (local < 8) return base + local;
+                break;
+            default:
+                break;
+        }
+        throw std::invalid_argument("Column is outside the selected indexing mode's domain");
+    }
 
     PIMCmd()
         : type_(PIMCmdType::NOP),
@@ -284,6 +321,8 @@ class PIMCmd
                 return "FILL";
             case PIMCmdType::MOV:
                 return "MOV";
+            case PIMCmdType::MAX:
+                return "MAX";
             case PIMCmdType::ADD:
                 return "ADD";
             case PIMCmdType::MUL:

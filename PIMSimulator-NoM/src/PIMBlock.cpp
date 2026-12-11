@@ -14,12 +14,31 @@
 
 #include <sstream>
 #include <string>
+#include <stdexcept>
 
 #include "PrintMacros.h"
 #include "SystemConfiguration.h"
 #include "half.h"
 
 using namespace DRAMSim;
+
+// FP16 maximum-number semantics: a single NaN yields the number; two NaNs
+// yield canonical qNaN. Equal zeros choose +0 if either operand is +0.
+void PIMBlock::maximum(BurstType& dstBst, BurstType& src0Bst, BurstType& src1Bst)
+{
+    if (pimPrecision_ != FP16)
+        throw std::invalid_argument("MAX currently supports FP16 only");
+    for (unsigned i = 0; i < 16; ++i)
+    {
+        const float a = float(src0Bst.fp16Data_[i]), b = float(src1Bst.fp16Data_[i]);
+        uint16_t result;
+        if (std::isnan(a)) result = std::isnan(b) ? 0x7e00 : src1Bst.u16Data_[i];
+        else if (std::isnan(b)) result = src0Bst.u16Data_[i];
+        else if (a == 0 && b == 0) result = src0Bst.u16Data_[i] & src1Bst.u16Data_[i];
+        else result = b > a ? src1Bst.u16Data_[i] : src0Bst.u16Data_[i];
+        dstBst.u16Data_[i] = result;
+    }
+}
 
 void PIMBlock::add(BurstType& dstBst, BurstType& src0Bst, BurstType& src1Bst)
 {

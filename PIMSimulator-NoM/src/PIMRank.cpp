@@ -562,10 +562,21 @@ void PIMRank::doPIM(BusPacket* packet)
 
 void PIMRank::doPIMBlock(BusPacket* packet, PIMCmd cCmd, int pimblock_id)
 {
+    if (cCmd.indexMode_ != PIMIndexMode::LEGACY)
+    {
+        const unsigned index = PIMCmd::columnGrfIndex(packet->column, cCmd.indexMode_);
+        cCmd.dstIdx_ = cCmd.src0Idx_ = cCmd.src1Idx_ = index;
+        cCmd.isAuto_ = 0;
+        cCmd.grfFull_ = 1;
+    }
     if (cCmd.type_ == PIMCmdType::FILL || cCmd.type_ == PIMCmdType::MOV)
     {
+        if (cCmd.type_ == PIMCmdType::FILL &&
+            (cCmd.dst_ == PIMOpdType::EVEN_BANK || cCmd.dst_ == PIMOpdType::ODD_BANK) &&
+            packet->busPacketType != WRITE)
+            throw std::invalid_argument("FILL bank stores must be triggered by WRITE commands");
         BurstType bst;
-        bool is_auto = (cCmd.type_ == PIMCmdType::FILL) ? true : false;
+        bool is_auto = cCmd.type_ == PIMCmdType::FILL && cCmd.indexMode_ == PIMIndexMode::LEGACY;
 
         readOpd(pimblock_id, bst, cCmd.src0_, packet, cCmd.src0Idx_, is_auto, cCmd.grfFull_, false);
         if (cCmd.isRelu_)
@@ -592,7 +603,7 @@ void PIMRank::doPIMBlock(BusPacket* packet, PIMCmd cCmd, int pimblock_id)
         }
         writeOpdTrans(pimblock_id, dstBst, cCmd.dst_, packet, jump_count);
     }
-    else if (cCmd.type_ == PIMCmdType::ADD || cCmd.type_ == PIMCmdType::MUL) // TODO: Add 16 GRF support
+    else if (cCmd.type_ == PIMCmdType::ADD || cCmd.type_ == PIMCmdType::MUL || cCmd.type_ == PIMCmdType::MAX) // TODO: Add 16 GRF support
     {
         BurstType dstBst;
         BurstType src0Bst;
@@ -606,6 +617,8 @@ void PIMRank::doPIMBlock(BusPacket* packet, PIMCmd cCmd, int pimblock_id)
         else if (cCmd.type_ == PIMCmdType::MUL)
             // dstBst = src0Bst * src1Bst;
             pimBlocks[pimblock_id].mul(dstBst, src0Bst, src1Bst);
+        else
+            pimBlocks[pimblock_id].maximum(dstBst, src0Bst, src1Bst);
 
         writeOpd(pimblock_id, dstBst, cCmd.dst_, packet, cCmd.dstIdx_, cCmd.isAuto_, cCmd.grfFull_, false);
     }
@@ -652,7 +665,7 @@ void PIMRank::doPIMBlock(BusPacket* packet, PIMCmd cCmd, int pimblock_id)
     }
     else if (cCmd.type_ == PIMCmdType::NOP && packet->busPacketType == WRITE)
     {
-        int grf_id = (cCmd.grfFull_) ? getGrfIdx16(packet->column) : getGrfIdx(packet->column);
+        int grf_id = cCmd.grfFull_ ? getGrfIdx16(packet->column) : getGrfIdx(packet->column);
         if (config.addrMapping.bankgroupParity(packet->bank) == 0)
         {
             *(packet->data) = pimBlocks[pimblock_id].grfA[grf_id];

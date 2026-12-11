@@ -356,6 +356,97 @@ void PIMKernel::readConvTensor(const ConvTensor& tensor, BurstType* destination)
     });
 }
 
+PoolTensor PIMKernel::describeMaxPool(const ConvTensor& input, unsigned output_begin_row) const
+{
+    const auto expected = describeConvTensor(input.depth, input.height, input.width, input.begin_row);
+    if (input.end_row != expected.end_row || input.active_channels != expected.active_channels)
+        throw std::invalid_argument("Pooling input disagrees with convolution placement");
+    if (output_begin_row == UINT32_MAX) output_begin_row = input.end_row;
+    const uint64_t end = uint64_t(output_begin_row) + (input.end_row - input.begin_row) / 2;
+    // Row bit 13 selects reserved/control space and is masked during PIM reads.
+    const uint64_t data_row_limit = 1u << 13;
+    if (input.end_row > data_row_limit || end > data_row_limit ||
+        (output_begin_row < input.end_row && end > input.begin_row))
+        throw std::invalid_argument("Pooling destination overlaps input or reserved rows");
+    return {input, output_begin_row, static_cast<unsigned>(end)};
+}
+
+PoolTensor PIMKernel::executeMaxPool(const ConvTensor& input, unsigned output_begin_row)
+{
+    const auto output = describeMaxPool(input, output_begin_row);
+    const unsigned groups = input.depth / 64;
+    const unsigned rows = (input.end_row - input.begin_row) / groups;
+    const unsigned active = input.active_channels;
+    auto commands = getMaxPoolCmds((rows / 2) * groups);
+    setControl(&bst_hab_pim_, true, getToggleCond(), false, false, false);
+    setControl(&bst_hab_, false, getToggleCond(), false, false, false);
+    parkIn();
+    changePIMMode(dramMode::SB, dramMode::HAB, active);
+    programCrf(commands, 0, active);
+    changePIMMode(dramMode::HAB, dramMode::HAB_PIM, active);
+
+    auto readCorner = [&](unsigned row, unsigned dx, const string& tag) {
+        for (int parity = 0; parity < 2; ++parity)
+        {
+            for (unsigned index = 0; index < 14; ++index)
+            {
+                const unsigned col = 1 + 16 * (index / 7) + 2 * (index % 7) + dx;
+                addTransactionAll(false, parity, 0, row, col, tag, &null_bst_, false, 1, active);
+            }
+            addBarrier(active);
+        }
+    };
+    for (unsigned y = 0; y < rows; y += 2)
+        for (unsigned group = 0; group < groups; ++group)
+        {
+            const unsigned top = input.begin_row + y * groups + group;
+            readCorner(top, 0, "POOL_LOAD_TOP_LEFT");
+            readCorner(top, 1, "POOL_MAX_TOP_RIGHT");
+            readCorner(top + groups, 0, "POOL_MAX_BOTTOM_LEFT");
+            readCorner(top + groups, 1, "POOL_MAX_BOTTOM_RIGHT");
+            const unsigned destination = output.begin_row + (y / 2) * groups + group;
+            for (int parity = 0; parity < 2; ++parity)
+            {
+                for (unsigned chunk = 0; chunk < 2; ++chunk)
+                    addTransactionAll(true, parity, 0, destination, 16 * chunk + 1, "POOL_WRITE_RESULT",
+                                       &null_bst_, false, 7, active);
+                addBarrier(active);
+            }
+        }
+    changePIMMode(dramMode::HAB_PIM, dramMode::HAB, active);
+    changePIMMode(dramMode::HAB, dramMode::SB, active);
+    parkOut();
+    return output;
+}
+
+void PIMKernel::readMaxPool(const PoolTensor& output, BurstType* destination)
+{
+    const auto expected = describeMaxPool(output.input_layout, output.begin_row);
+    if (!destination || output.end_row != expected.end_row)
+        throw std::invalid_argument("Invalid pooling readback descriptor/destination");
+    const auto& input = output.input_layout;
+    const unsigned groups = input.depth / 64;
+    const unsigned rows = (input.end_row - input.begin_row) / groups;
+    const unsigned channels_per_tile = input.active_channels / (input.width / 28);
+    for (unsigned chunk = 0; chunk < input.depth / 16; ++chunk)
+        for (unsigned y = 0; y < output.height(); ++y)
+            for (unsigned x = 0; x < output.width(); ++x)
+            {
+                const unsigned unit = (2 * y) / rows;
+                const unsigned channel = (x / 14) * channels_per_tile +
+                                          unit / (num_banks_per_bg_ * num_pim_ranks_);
+                const unsigned rank = (unit / num_banks_per_bg_) % num_pim_ranks_;
+                const unsigned bank = unit % num_banks_per_bg_;
+                const unsigned bg = (x % 14 >= 7 ? 2 : 0) + (chunk % 4 >= 2 ? 1 : 0);
+                unsigned row = output.begin_row + ((2 * y) % rows / 2) * groups + chunk / 4;
+                unsigned col = 16 * (chunk % 2) + 1 + x % 7;
+                const auto address = pim_addr_mgr_->addrGenSafe(channel, rank, bg, bank, row, col);
+                const size_t index = size_t(chunk) * output.height() * output.width() +
+                                      y * output.width() + x;
+                mem_->addTransaction(false, address, "POOL_OUTPUT", &destination[index]);
+            }
+}
+
 void PIMKernel::preloadConv(NumpyBurstType* operand, unsigned& ending_row,
                              unsigned& unused_channels, unsigned starting_row, bool skip_allocation)
 {

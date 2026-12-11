@@ -26,6 +26,7 @@ bool operator!=(const PIMCmd& lhs, const PIMCmd& rhs)
 
 void PIMCmd::fromInt(uint32_t val)
 {
+    indexMode_ = PIMIndexMode::LEGACY;
     type_ = PIMCmdType(fromBit(val, 4, 28));
     switch (type_)
     {
@@ -53,7 +54,8 @@ void PIMCmd::fromInt(uint32_t val)
         case PIMCmdType::MOV:
             dst_ = PIMOpdType(fromBit(val, 3, 25));
             src0_ = PIMOpdType(fromBit(val, 3, 22));
-            isRelu_ = fromBit(val, 1, 17);
+            isRelu_ = fromBit(val, 1, reluShift);
+            indexMode_ = PIMIndexMode(fromBit(val, indexModeWidth, indexModeShift));
             loopCount_ = fromBit(val, 4, 13);
             grfFull_ = fromBit(val, 1, 12);
             dstIdx_ = fromBit(val, 4, 8);
@@ -71,6 +73,7 @@ void PIMCmd::fromInt(uint32_t val)
 
         case PIMCmdType::MAD:
             src2_ = PIMOpdType(fromBit(val, 3, 16));
+        case PIMCmdType::MAX:
         case PIMCmdType::ADD:
         case PIMCmdType::MUL:
         case PIMCmdType::MAC:
@@ -78,6 +81,8 @@ void PIMCmd::fromInt(uint32_t val)
             dst_ = PIMOpdType(fromBit(val, 3, 25));
             src0_ = PIMOpdType(fromBit(val, 3, 22));
             src1_ = PIMOpdType(fromBit(val, 3, 19));
+            if (type_ == PIMCmdType::MAX || type_ == PIMCmdType::ADD || type_ == PIMCmdType::MUL)
+                indexMode_ = PIMIndexMode(fromBit(val, indexModeWidth, indexModeShift));
             isAuto_ = fromBit(val, 1, 15);
             grfFull_ = fromBit(val, 1, 12);
             dstIdx_ = fromBit(val, 4, 8);
@@ -92,6 +97,31 @@ void PIMCmd::fromInt(uint32_t val)
 
 void PIMCmd::validationCheck() const
 {
+    if (static_cast<unsigned>(indexMode_) > 3)
+        throw std::invalid_argument("Unknown column indexing mode");
+    if (indexMode_ != PIMIndexMode::LEGACY && type_ != PIMCmdType::FILL &&
+        type_ != PIMCmdType::MOV && type_ != PIMCmdType::MAX && type_ != PIMCmdType::ADD &&
+        type_ != PIMCmdType::MUL)
+        throw std::invalid_argument("Column indexing is supported by FILL, MOV, ADD, MUL and MAX");
+    if (type_ == PIMCmdType::MAX)
+    {
+        auto reg = [](PIMOpdType type) {
+            return type == PIMOpdType::GRF_A || type == PIMOpdType::GRF_B || type == PIMOpdType::GRF_C;
+        };
+        auto bank = [](PIMOpdType type) {
+            return type == PIMOpdType::EVEN_BANK || type == PIMOpdType::ODD_BANK;
+        };
+        if (!reg(dst_) || !(reg(src0_) || bank(src0_)) || !(reg(src1_) || bank(src1_)) ||
+            (bank(src0_) && bank(src1_)))
+            throw std::invalid_argument("MAX requires a GRF destination and at most one bank source");
+    }
+    if (type_ == PIMCmdType::FILL &&
+        (dst_ == PIMOpdType::EVEN_BANK || dst_ == PIMOpdType::ODD_BANK))
+    {
+        if (src0_ != PIMOpdType::GRF_A && src0_ != PIMOpdType::GRF_B && src0_ != PIMOpdType::GRF_C)
+            throw std::invalid_argument("FILL bank stores require a GRF source");
+        return;
+    }
     if (type_ == PIMCmdType::MOV || type_ == PIMCmdType::FILL)
     {
         if (dst_ == PIMOpdType::EVEN_BANK || dst_ == PIMOpdType::ODD_BANK)
@@ -163,7 +193,8 @@ uint32_t PIMCmd::toInt() const
             val |= toBit(src1Idx_, 4, 0);
             val |= toBit(grfFull_, 1, 12);
             val |= toBit(loopCount_, 4, 13);
-            val |= toBit(isRelu_, 1, 17);
+            val |= toBit(isRelu_, 1, reluShift);
+            val |= toBit(int(indexMode_), indexModeWidth, indexModeShift);
             break;
 
         case PIMCmdType::NOM1:
@@ -176,6 +207,7 @@ uint32_t PIMCmd::toInt() const
 
         case PIMCmdType::MAD:
             val |= toBit(int(src2_), 3, 16);
+        case PIMCmdType::MAX:
         case PIMCmdType::ADD:
         case PIMCmdType::MUL:
         case PIMCmdType::MAC:
@@ -183,6 +215,8 @@ uint32_t PIMCmd::toInt() const
             val |= toBit(int(dst_), 3, 25);
             val |= toBit(int(src0_), 3, 22);
             val |= toBit(int(src1_), 3, 19);
+            if (type_ == PIMCmdType::MAX || type_ == PIMCmdType::ADD || type_ == PIMCmdType::MUL)
+                val |= toBit(int(indexMode_), indexModeWidth, indexModeShift);
             val |= toBit(isAuto_, 1, 15);
             val |= toBit(grfFull_, 1, 12);
             val |= toBit(dstIdx_, 4, 8);
@@ -239,6 +273,7 @@ std::string PIMCmd::toStr() const
                 ss << dstIdx_ << " <- col " << src0Idx_;
             break;
 
+        case PIMCmdType::MAX:
         case PIMCmdType::ADD:
         case PIMCmdType::MUL:
         case PIMCmdType::MAC:
@@ -261,6 +296,13 @@ std::string PIMCmd::toStr() const
     if (isAuto_)
     {
         ss << ", auto";
+    }
+    switch (indexMode_)
+    {
+        case PIMIndexMode::PAIR_EVEN: ss << ", pairs-even"; break;
+        case PIMIndexMode::PAIR_ODD: ss << ", pairs-odd"; break;
+        case PIMIndexMode::SEGMENTED: ss << ", segmented"; break;
+        default: break;
     }
     return ss.str();
 }

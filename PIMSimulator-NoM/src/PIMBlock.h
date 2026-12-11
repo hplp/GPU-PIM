@@ -41,6 +41,7 @@ class PIMBlock
     BurstType mOut;
     BurstType aOut;
 
+    void maximum(BurstType& dstBst, BurstType& src0Bst, BurstType& src1Bst);
     void add(BurstType& dstBst, BurstType& src0Bst, BurstType& src1Bst);
     void mac(BurstType& dstBst, BurstType& src0Bst, BurstType& src1Bst);
     void mul(BurstType& dstBst, BurstType& src0Bst, BurstType& src1Bst);

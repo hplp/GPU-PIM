@@ -1,0 +1,25 @@
+{
+  "input_shape": [
+    64,
+    224,
+    224
+  ],
+  "output_shape": [
+    64,
+    112,
+    112
+  ],
+  "dtype": "float16",
+  "layout": "CHW",
+  "kernel": [
+    2,
+    2
+  ],
+  "stride": [
+    2,
+    2
+  ],
+  "padding": 0,
+  "seed": 1113,
+  "relu_input": false
+}

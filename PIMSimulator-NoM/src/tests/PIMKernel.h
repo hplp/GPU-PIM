@@ -43,6 +43,19 @@ struct ConvLayerResult
     unsigned scratch_end_row; // output.end_row through this row is temporary
 };
 
+// End-of-block layout: retain input PIM/bank ownership, but each bank stores
+// seven pooled positions per channel chunk in columns 1..7 and 17..23.
+// This descriptor is deliberately distinct from convolution's 14-position tiles.
+struct PoolTensor
+{
+    ConvTensor input_layout;
+    unsigned begin_row, end_row;
+    unsigned depth() const { return input_layout.depth; }
+    unsigned height() const { return input_layout.height / 2; }
+    unsigned width() const { return input_layout.width / 2; }
+    size_t burstCount() const { return input_layout.burstCount() / 4; }
+};
+
 class PIMKernel
 {
   public:
@@ -114,6 +127,11 @@ class PIMKernel
                                      bool use_nom = false);
     // Destination must have burstCount() entries and remain alive until runPIM().
     void readConvTensor(const ConvTensor& tensor, BurstType* destination);
+
+    // Non-NoM, 2x2 stride-2 max pooling. Default destination follows the input.
+    PoolTensor describeMaxPool(const ConvTensor& input, unsigned output_begin_row = UINT32_MAX) const;
+    PoolTensor executeMaxPool(const ConvTensor& input, unsigned output_begin_row = UINT32_MAX);
+    void readMaxPool(const PoolTensor& output, BurstType* destination);
 
     void preloadConv(NumpyBurstType* operand, unsigned& ending_row, unsigned& unused_channels, unsigned starting_row = 0, bool skip_allocation = false);
     void preloadGemv(NumpyBurstType* operand, unsigned starting_row = 0, unsigned starting_col = 0);

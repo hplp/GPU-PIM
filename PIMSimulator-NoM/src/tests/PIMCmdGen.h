@@ -257,6 +257,48 @@ class ConvPIMKernel : public IPIMCmd
     }
 };
 
+// One CRF program for every local row-pair/channel-group in a pooling layer.
+inline vector<PIMCmd> getMaxPoolCmds(unsigned blocks)
+{
+    if (!blocks || blocks > 32768)
+        throw invalid_argument("Invalid max-pooling loop count");
+    vector<PIMCmd> commands;
+    for (int parity = 0; parity < 2; ++parity)
+    {
+        PIMCmd load(PIMCmdType::FILL, parity ? PIMOpdType::GRF_B : PIMOpdType::GRF_A,
+                    parity ? PIMOpdType::ODD_BANK : PIMOpdType::EVEN_BANK, 14 - 1, 1,
+                    0, 0, 0, 0, 1);
+        load.indexMode_ = PIMIndexMode::PAIR_ODD;
+        commands.push_back(load);
+    }
+    for (int corner = 0; corner < 3; ++corner)
+    {
+        for (int parity = 0; parity < 2; ++parity)
+        {
+            const auto reg = parity ? PIMOpdType::GRF_B : PIMOpdType::GRF_A;
+            PIMCmd maximum(PIMCmdType::MAX, reg, reg,
+                           parity ? PIMOpdType::ODD_BANK : PIMOpdType::EVEN_BANK,
+                           1, 0, 0, 0, 1);
+            maximum.indexMode_ = PIMIndexMode::PAIR_ODD;
+            commands.push_back(maximum);
+            commands.emplace_back(PIMCmdType::JUMP, 14 - 1, 2, 0);
+        }
+    }
+    for (int parity = 0; parity < 2; ++parity)
+    {
+        PIMCmd store(PIMCmdType::FILL,
+                     parity ? PIMOpdType::ODD_BANK : PIMOpdType::EVEN_BANK,
+                     parity ? PIMOpdType::GRF_B : PIMOpdType::GRF_A,
+                     14 - 1, 1, 0, 0, 0, 0, 1);
+        store.indexMode_ = PIMIndexMode::SEGMENTED; // columns 1..7 / 17..23 -> registers 1..7 / 9..15
+        commands.push_back(store);
+    }
+    const unsigned offset = commands.size() + 1;
+    commands.emplace_back(PIMCmdType::JUMP, blocks - 1, offset, 1);
+    commands.emplace_back(PIMCmdType::EXIT, 0);
+    return commands;
+}
+
 class PIMCmdGen
 {
   public:

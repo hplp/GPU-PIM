@@ -8,9 +8,7 @@ These research extensions were developed at the **High-Performance Low-Power (HP
 
 ## Implementation status
 
-> **Research prototype:** The performance simulator implements single-layer distributed convolution, including halo fill, partial-result computation, alignment, and final accumulation, with and without NoM. The functional simulator is not currently operational with these extensions, and numerical correctness has not been fully validated through functional simulation. Compatibility with the original Aquabolt-XL benchmarks has not been tested after the substantial architectural changes.
->
-> ReLU functionality exists, but complete multi-layer CNN blocks and max pooling are not integrated. Timing results should be interpreted within the modeling assumptions below, rather than as evidence of functional correctness.
+> **Research prototype:** Non-NoM functional convolution is operational and has passed the default 64×224×224 regression. Standalone 2×2 max pooling and resident convolution-to-pooling execution are implemented and tested. Validation coverage is described below; it does not establish arbitrary-shape support. Timing results remain subject to the simulator's modeling assumptions. Compatibility of all original benchmarks has not been established.
 
 ## Overview
 
@@ -126,7 +124,7 @@ kernel->runPIM();
 
 Each convolution still includes its existing final-writeback ReLU. These methods
 support the existing 3×3, same-size convolution mapping with depths divisible by
-64; they do not implement pooling or general graph execution. Preload and
+64; pooling uses the separate API below, and general graph execution is not provided. Preload and
 readback use one physical-layout traversal. Conventional halo and alignment
 copies share one buffered transfer executor, preserving read-before-write order.
 
@@ -150,6 +148,181 @@ Functional and benchmark fixtures use the common `makeTestMemory` /
 `makeTestKernel` helpers in `TestCases.h`; `PIMTestConfig` selects the device and
 system configuration. The kernel channel count comes from the loaded simulator
 configuration rather than a functional-fixture constant.
+
+## Standalone max pooling (non-NoM)
+
+`executeMaxPool()` implements FP16, no-padding, 2×2 max pooling with stride 2.
+Its input is an existing convolution-layout `ConvTensor`, including completed
+Conv→ReLU output. All input channel groups and each pair of activation rows stay
+in their original PIM unit. The kernel performs no halo fill, cross-PIM copy,
+partial-result alignment, or host-side numerical computation.
+
+Each bank has two channel chunks with 14 horizontal positions each. Seven
+horizontal pairs per chunk map to registers 1–7 and 9–15. GRF_A holds the
+even-bank maxima, and GRF_B holds the odd-bank maxima. An input pair at columns
+`1+16*s+2*p` and `2+16*s+2*p` uses register `8*s+p+1`, where `s` is 0 or 1 and
+`p` is 0 through 6. Registers 0 and 8 are unused by pooling. Every SIMD lane remains a separate channel. Adjacent logical
+activation rows are `depth/64` physical DRAM rows apart.
+
+### ISA and microcode
+
+- `MAX` occupies previously reserved opcode 7; existing opcode values are
+  preserved. It compares
+  FP16 vectors lane by lane and returns operand bits, with no rounding for
+  finite values. It permits a GRF destination and at most one bank source.
+- A two-bit `PIMIndexMode` field selects legacy indexing (0), even-aligned
+  pairs (1), odd-aligned pairs (2), or segmented direct indexing (3). The field
+  occupies the common bits **[18:17]** for FILL, MOV, ADD, MUL and MAX.
+  FILL/MOV's ReLU flag is at bit **20**. Opcode, operand types, register-index
+  fields, repeat counts, `grfFull_`, and `isAuto_` retain their locations.
+  Mode 0 preserves existing `isAuto_`/`grfFull_` behavior.
+  Explicit modes use all 16 GRF entries, regardless of those legacy flags.
+
+  For a column `c`, define `s=c/16` and `l=c%16`:
+
+  | Mode | Register index | Valid columns |
+  |---|---|---|
+  | 1: even pairs | `8*s + l/2` | 0–31 |
+  | 2: odd pairs | `8*s + (l+1)/2` | 1–14, 17–30 |
+  | 3: segmented direct | `8*s + l` | 0–7, 16–23 |
+
+  Integer division is used. Mode 1 maps 0/1→0, 14/15→7, 16/17→8, and
+  30/31→15. Mode 2 maps 1/2→1, 13/14→7, 17/18→9, and 29/30→15;
+  it rejects segment-boundary columns instead of crossing segments. Pooling
+  FILL/MAX instructions use mode 2. Its FILL bank stores use mode 3 so columns
+  1–7 select GRF 1–7 and columns 17–23 select GRF 9–15. This explicitly avoids
+  ordinary `column%16` indexing, which would alias the two channel chunks.
+- MAX follows maximum-number semantics: a single NaN yields the numeric
+  operand, two NaNs yield canonical FP16 qNaN, and equal zeros select +0 if
+  either is +0. Pooling does not apply ReLU; standalone negative inputs are
+  supported.
+- `getMaxPoolCmds()` generates one 18-instruction CRF program. Each local
+  row-pair/channel-group uses two repeated FILLs, six MAX/JUMP pairs, and two
+  repeated FILL bank stores. An outer JUMP reuses the program for the remaining
+  local blocks. Initial values are loaded, never initialized to zero.
+- A FILL with a bank destination and GRF source is a repeated store, triggered
+  only by WRITE commands. Its four-bit repeat count stays at [16:13]. Legacy
+  NOP writeback and its 15-bit repeat count at [27:13] remain unchanged; NOP
+  carries no indexing selector. This avoids moving its control fields to make
+  space for indexing. MACX and `isAuto_` remain separate for now.
+
+Rebuild and regenerate microcode after this experimental encoding change;
+previously encoded indexed/ReLU instruction words use the older positions.
+A self-contained prompt for a later three-bit selector design is saved in
+[UNIFIED_INDEX_SELECTOR_PROMPT.md](UNIFIED_INDEX_SELECTOR_PROMPT.md).
+
+A bank read triggers each load/MAX through the existing PIM command timing
+path. MAX uses the same modeled command cadence as vector ADD; no separate
+comparator pipeline latency is introduced. This is an architectural timing
+assumption, not a validated physical comparator implementation. All source
+reads, destination writes, CRF programming, and mode transitions remain in the
+simulated schedule.
+
+### Pooled output and API
+
+The returned `PoolTensor` retains its source placement as metadata. Its logical
+shape is `C×H/2×W/2`. Each bank stores the two seven-position output chunks at
+columns 1–7 and 17–23; remaining columns are unused. Each PIM uses half as many
+DRAM rows as its input. No compaction across PIM units is attempted.
+
+```cpp
+auto input = kernel->loadConvTensor(input_data);
+auto output = kernel->executeMaxPool(input);
+std::vector<BurstType> result(output.burstCount());
+kernel->readMaxPool(output, result.data());
+kernel->runPIM();
+```
+
+The default destination starts at `input.end_row`. An explicit disjoint
+`output_begin_row` can be supplied. Overlapping input/output and reserved rows
+are rejected. Upload/readback buffers must survive until queued transactions
+are drained. As with convolution, `executeMaxPool()` queues final writes;
+`runPIM()` completes them. Passing `conv_result.output` directly to pooling
+requires no intermediate host read/reload.
+
+`PoolTensor` is intentionally different from `ConvTensor`: seven-position
+pooled segments do not have the convolution input layout. Rearranging pooled
+output for a subsequent VGG block is future work. This implementation also
+retains the completed convolution output in DRAM; eliminating that materialization
+through convolution/pooling fusion is not implemented.
+
+### Tests and timing
+
+Generate the file-backed reference data with a Python environment containing NumPy:
+
+```bash
+python3 data/maxpool/gen_maxpool.py
+```
+
+The default files are written beside the generator, regardless of the working
+directory: `data/maxpool/input.npy` (64×224×224 FP16 CHW), `output.npy`
+(64×112×112 FP16 CHW), and `metadata.json` (shape, seed and pooling parameters).
+There are no pooling weights. The reference is a direct NumPy 2×2, stride-2 max
+with no padding. Default inputs are signed; `--relu-input` generates nonnegative
+input representative of Conv→ReLU output. Pooling itself never applies ReLU.
+
+```bash
+scons NO_STORAGE=0 NO_LIBRARY=1
+env -u PIM_CONV_NOM ./sim --gtest_filter=PIMKernelFixture.maxpool
+env -u PIM_CONV_NOM ./sim --gtest_filter='MaxPoolInstructionTest.*:PIMMaxPool.*'
+```
+
+`PIMKernelFixture.maxpool` loads these `.npy` files, derives the workload shape
+from the input, and checks that the output shape is exactly C×H/2×W/2. Set
+`PIM_POOL_DATA_DIR` to use a different directory. The reference and input must
+both be FP16 CHW arrays. Missing files and mismatched shapes fail explicitly.
+
+For a different dataset without replacing the default files:
+
+```bash
+python3 data/maxpool/gen_maxpool.py --depth 128 --height 8 --width 56 \
+  --directory data/maxpool/custom_128x8x56 --seed 1113 --relu-input
+env -u PIM_CONV_NOM PIM_POOL_DATA_DIR=data/maxpool/custom_128x8x56 \
+  ./sim --gtest_filter=PIMKernelFixture.maxpool
+```
+
+The generator accepts positive channel counts and even spatial dimensions;
+simulator runs still require the existing convolution-compatible placement
+constraints. The functional file-backed test reads dimensions from the files;
+the timing test continues to use `PIM_POOL_D/H/W` and does not load `.npy` data.
+
+Tests compare pooled output bit-for-bit. Additional deterministic in-code
+references exercise all winning corners,
+ties, negative windows, poisoned halo columns, and input preservation. Additional
+cases cover depths 64/128/256/512, bank/channel boundaries, nonzero base rows,
+and an explicit output allocation before the input. An integration test consumes
+resident Conv→ReLU output without an intermediate read/reload. Instruction tests
+cover every column in both pair modes, segmented register selection and FILL bank
+writeback, common field positions, unchanged legacy repeat counts, ReLU loads
+and stores, encoding round trips for all supported opcodes/modes, NaNs,
+infinities, and signed zeros.
+
+After functional validation:
+
+```bash
+scons NO_STORAGE=1 NO_LIBRARY=1
+env -u PIM_CONV_NOM ./sim --gtest_filter=PIMProjectBench.maxpool
+```
+
+`PIM_POOL_D`, `PIM_POOL_H`, `PIM_POOL_W`, and `PIM_POOL_INPUT_ROW` select the
+performance workload (defaults: 64, 224, 224, 7). The timing entry point uses
+exactly the same pooling scheduler, assumes input is resident, and excludes
+activation upload and host readback. It reports raw `pim_cycles`. XML properties
+also give **derived** vector-read, vector-write, and MAX-operation counts, not
+hardware-counter measurements. The convolution sweep scripts continue to run
+convolution cases only.
+
+Measured with the current 64-channel configuration and `NO_STORAGE=1`, after
+functional validation:
+
+| Input C×H×W | Input base row | Active channels | Pooling cycles |
+|---|---:|---:|---:|
+| 64×224×224 | 7 | 56 | 3,288 |
+| 512×8×56 | 11 | 2 | 5,840 |
+
+These measurements include kernel setup and execution, exclude upload/readback,
+and use the MAX timing assumption above. They are not speedups against another
+pooling implementation.
 
 ## Building and running
 
@@ -381,13 +554,13 @@ The benchmark's printed `Speed-up` instead divides its non-PIM cycle count by it
 
 ## Current scope and future work
 
-The current scope is single-layer distributed convolution performance modeling. ReLU support already exists, but has not been integrated into a complete sequence such as:
+The current scope includes non-NoM convolution with final-writeback ReLU, standalone max pooling, and resident layer-composition tests. End-to-end performance evaluation of a complete sequence remains to be completed:
 
 ```text
 Conv → ReLU → Conv → ReLU → MaxPool
 ```
 
-Future work includes functional validation, testing the original benchmarks after the architectural changes, max pooling, consecutive-layer integration, and evaluating intermediate placement across complete CNN blocks. More detailed NoM bandwidth/contention modeling and broader convolution configurations are possible extensions; neither is claimed as complete here.
+Future work includes broader functional coverage, testing the original benchmarks after the architectural changes, pooled-output preparation for subsequent blocks, and end-to-end evaluation across complete CNN blocks. More detailed NoM bandwidth/contention modeling and broader convolution configurations are possible extensions; neither is claimed as complete here.
 
 ## Authors and licensing
 
