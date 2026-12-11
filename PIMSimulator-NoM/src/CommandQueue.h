@@ -104,6 +104,7 @@ class CommandQueue : public SimulatorObject
     // preloaded system configuration parameters
     unsigned num_ranks_;
     unsigned num_banks_;
+    unsigned num_bank_groups_;
     unsigned cmd_queue_depth_;
     unsigned xaw_;
     unsigned total_row_accesses_;

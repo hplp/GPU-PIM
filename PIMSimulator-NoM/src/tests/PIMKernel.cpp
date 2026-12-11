@@ -128,7 +128,7 @@ void PIMKernel::changePIMMode(dramMode curMode, dramMode nextMode, int active_ch
         addTransactionAll(true, 0, 0, pim_abmr_ra_, 0x1f, "START_SB_TO_HAB_", &null_bst_, false, 1, active_channels);
         // use BG1 for BG pairing
         addTransactionAll(true, 1, 0, pim_abmr_ra_, 0x1f, &null_bst_, false, 1, active_channels);
-        if (num_banks_ >= 2)
+        if (num_bank_groups_ >= 2)
         {
             addTransactionAll(true, 2, 0, pim_abmr_ra_, 0x1f, &null_bst_, false, 1, active_channels);
             addTransactionAll(true, 3, 0, pim_abmr_ra_, 0x1f, "END_SB_TO_HAB_", &null_bst_, false, 1, active_channels);
@@ -514,12 +514,11 @@ void PIMKernel::issueConvHaloFills(unsigned in_starting_row, unsigned in_ending_
                                     read_addr = pim_addr_mgr_->addrGenSafe(ch, ra_idx, bg_idx + 2, bank_idx, i, cols[2]);
                                     write_addr = pim_addr_mgr_->addrGenSafe(ch, ra_idx, bg_idx, bank_idx, i, cols[3]);
                                     addHaloTransfer(read_addr, write_addr);
+                                }
 
-                                    // sets image edges to 0
-                                    if (k == 0)
-                                        halo_zero_addrs.push_back(pim_addr_mgr_->addrGenSafe(ch, ra_idx, bg_idx, bank_idx, i, cols[1]));
-                                    if (k == (num_channels_per_row - 1))
-                                        halo_zero_addrs.push_back(pim_addr_mgr_->addrGenSafe(ch, ra_idx, bg_idx + 2, bank_idx, i, cols[3]));
+                                if (k == 0)
+                                {
+                                    halo_zero_addrs.push_back(pim_addr_mgr_->addrGenSafe(ch, ra_idx, bg_idx, bank_idx, i, cols[1]));
                                 }
 
                                 if (k != (num_channels_per_row - 1))
@@ -534,6 +533,11 @@ void PIMKernel::issueConvHaloFills(unsigned in_starting_row, unsigned in_ending_
                                     write_addr = pim_addr_mgr_->addrGenSafe(ch, ra_idx, bg_idx + 2, bank_idx, i, cols[3]);
                                     addHaloTransfer(read_addr, write_addr);
                                 }
+                                else
+                                {
+                                    halo_zero_addrs.push_back(pim_addr_mgr_->addrGenSafe(ch, ra_idx, bg_idx + 2, bank_idx, i, cols[3]));
+                                }
+
                             }
                         }
                     }

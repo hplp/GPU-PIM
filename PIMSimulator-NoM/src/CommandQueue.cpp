@@ -54,6 +54,7 @@ CommandQueue::CommandQueue(vector<vector<BankState>>& states, ostream& simLog)
 
     // set system parameters
     num_ranks_ = getConfigParam(UINT, "NUM_RANKS");
+    num_bank_groups_ = getConfigParam(UINT, "NUM_BANK_GROUPS");
     num_banks_ = getConfigParam(UINT, "NUM_BANKS");
     cmd_queue_depth_ = getConfigParam(UINT, "CMD_QUEUE_DEPTH");
     xaw_ = getConfigParam(UINT, "XAW");
@@ -421,9 +422,8 @@ bool CommandQueue::isIssuable(BusPacket* busPacket)
         case ACTIVATE:
 
             // allow bank 4 for BG pairing
-            static const unsigned banks_per_bg = num_banks_ / getConfigParam(UINT, "NUM_BANK_GROUPS");
-            if ((*ranks)[busPacket->rank]->mode_ != dramMode::SB && busPacket->bank >= 2 &&
-                busPacket->bank != banks_per_bg)
+            static const unsigned banks_per_bg = num_banks_ / num_bank_groups_;
+            if ((*ranks)[busPacket->rank]->mode_ != dramMode::SB && (busPacket->bank / banks_per_bg) >= 2)
             {
                 return false;
             }
