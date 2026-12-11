@@ -143,6 +143,7 @@ class PIMKernel
     unsigned cycle_;
     unsigned num_banks_, num_pim_blocks_, num_bank_groups_, num_total_pim_blocks_, num_banks_per_bg_;
     BurstType null_bst_, bst_hab_pim_, bst_hab_nom_, bst_hab_, bst_rst_grf_;
+    BurstType zero_bst_;  // always zero
     BurstType crf_bst_[8][4];
     BurstType* srf_bst_;
     vector<int> pim_chans_;

@@ -126,11 +126,12 @@ void PIMKernel::changePIMMode(dramMode curMode, dramMode nextMode, int active_ch
     if (curMode == dramMode::SB && nextMode == dramMode::HAB)
     {
         addTransactionAll(true, 0, 0, pim_abmr_ra_, 0x1f, "START_SB_TO_HAB_", &null_bst_, false, 1, active_channels);
-        addTransactionAll(true, 0, 1, pim_abmr_ra_, 0x1f, &null_bst_, false, 1, active_channels);
-        if (num_banks_ >= 2)
+        // use BG1 for BG pairing
+        addTransactionAll(true, 1, 0, pim_abmr_ra_, 0x1f, &null_bst_, false, 1, active_channels);
+        if (num_bank_groups_ >= 2)
         {
             addTransactionAll(true, 2, 0, pim_abmr_ra_, 0x1f, &null_bst_, false, 1, active_channels);
-            addTransactionAll(true, 2, 1, pim_abmr_ra_, 0x1f, "END_SB_TO_HAB_", &null_bst_, false, 1, active_channels);
+            addTransactionAll(true, 3, 0, pim_abmr_ra_, 0x1f, "END_SB_TO_HAB_", &null_bst_, false, 1, active_channels);
         }
     }
     else if (curMode == dramMode::HAB)
@@ -138,7 +139,7 @@ void PIMKernel::changePIMMode(dramMode curMode, dramMode nextMode, int active_ch
         if (nextMode == dramMode::SB)
         {
             addTransactionAll(true, 0, 0, pim_sbmr_ra_, 0x1f, "START_HAB_TO_SB", &null_bst_, false, 1, active_channels);
-            addTransactionAll(true, 0, 1, pim_sbmr_ra_, 0x1f, "END_HAB_TO_SB", &null_bst_, false, 1, active_channels);
+            addTransactionAll(true, 1, 0, pim_sbmr_ra_, 0x1f, "END_HAB_TO_SB", &null_bst_, false, 1, active_channels);
         }
         else if (nextMode == dramMode::HAB_PIM)
         {
@@ -481,6 +482,7 @@ void PIMKernel::issueConvHaloFills(unsigned in_starting_row, unsigned in_ending_
 {
     halo_transfers_.clear();
     halo_transfer_data_.clear();
+    vector<uint64_t> halo_zero_addrs;
     auto addHaloTransfer = [&](uint64_t read_addr, uint64_t write_addr)
     {
         halo_transfers_.push_back({read_addr, write_addr});
@@ -514,6 +516,11 @@ void PIMKernel::issueConvHaloFills(unsigned in_starting_row, unsigned in_ending_
                                     addHaloTransfer(read_addr, write_addr);
                                 }
 
+                                if (k == 0)
+                                {
+                                    halo_zero_addrs.push_back(pim_addr_mgr_->addrGenSafe(ch, ra_idx, bg_idx, bank_idx, i, cols[1]));
+                                }
+
                                 if (k != (num_channels_per_row - 1))
                                 {
                                     int next_ch = ch + channel_shift;
@@ -526,6 +533,11 @@ void PIMKernel::issueConvHaloFills(unsigned in_starting_row, unsigned in_ending_
                                     write_addr = pim_addr_mgr_->addrGenSafe(ch, ra_idx, bg_idx + 2, bank_idx, i, cols[3]);
                                     addHaloTransfer(read_addr, write_addr);
                                 }
+                                else
+                                {
+                                    halo_zero_addrs.push_back(pim_addr_mgr_->addrGenSafe(ch, ra_idx, bg_idx + 2, bank_idx, i, cols[3]));
+                                }
+
                             }
                         }
                     }
@@ -555,6 +567,9 @@ void PIMKernel::issueConvHaloFills(unsigned in_starting_row, unsigned in_ending_
                              use_nom ? "HALO_FILL_WRITE_CHANNEL_BOUNDARY" : "HALO_FILL_WRITE",
                              &halo_transfer_data_[t]);
     }
+
+    for (uint64_t write_addr : halo_zero_addrs)
+        mem_->addTransaction(true, write_addr, "HALO_FILL_ZERO", &zero_bst_);
 
     addBarrier(num_working_channels);
 }
@@ -721,7 +736,8 @@ void PIMKernel::issueConvAlignTransfers(unsigned in_ending_row, int output_rows_
 
     for (uint64_t write_addr : zero_write_addrs_)
     {
-        mem_->addTransaction(true, write_addr, "ALIGN_PARTIAL_RESULTS_ZERO", &null_bst_);
+        // null_bst_ gets overwritten by reads
+        mem_->addTransaction(true, write_addr, "ALIGN_PARTIAL_RESULTS_ZERO", &zero_bst_);
     }
 
     addBarrier(num_working_channels);
@@ -794,6 +810,8 @@ void PIMKernel::executeConv(NumpyBurstType* w_data, NumpyBurstType* i_data, unsi
     pim_cmds = PIMCmdGen::getPIMCmds(KernelType::CONV, 0, z_per_pim);
     setControl(&bst_hab_pim_, true, getToggleCond(), false, true, true);
     setControl(&bst_rst_grf_, true, getToggleCond(), false, true, false, false);
+    // needed to exit HAB_PIM
+    setControl(&bst_hab_, false, getToggleCond(), false, false, false);
     parkIn();
     changePIMMode(dramMode::SB, dramMode::HAB, num_working_channels);
     programCrf(pim_cmds, 0, num_working_channels);

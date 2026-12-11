@@ -102,27 +102,37 @@ Use Linux with a C++17 compiler, Conda, SCons, GoogleTest, and pthreads. The sup
 ```bash
 conda env create --name pimsim -f conda_env.yml
 conda activate pimsim
-scons NO_STORAGE=1
+scons
 ```
 
-The build produces `./sim` and, by default, simulator libraries under `libdramsim/`. `NO_STORAGE=1` selects the no-data performance mode; it does not validate numerical outputs. The build reads GoogleTest include/library paths from `CONDA_PREFIX` and defaults to 32 parallel jobs. `NO_LIBRARY=1` can be added when only the executable is needed.
-
-The functional/data-mode build described in the original documentation is not a supported validation path for these extensions at present.
+The build produces `./sim` and, by default, simulator libraries under `libdramsim/`. Using `NO_STORAGE=1` with `scon` selects the no-data performance mode; it does not validate numerical outputs. The build reads GoogleTest include/library paths from `CONDA_PREFIX` and defaults to 32 parallel jobs. `NO_LIBRARY=1` can be added when only the executable is needed.
 
 ### Single convolution benchmark
 
 Run the default workload (64 input channels, 224×224 spatial dimensions, 3×3 kernel, 64 output channels) with NoM:
 
+Performance:
 ```bash
 PIM_CONV_D=64 PIM_CONV_H=224 PIM_CONV_W=224 PIM_CONV_NOM=1 \
   ./sim --gtest_filter=PIMBenchFixture.conv
 ```
+Functionality:
+```bash
+PIM_CONV_D=64 PIM_CONV_H=224 PIM_CONV_W=224 PIM_CONV_NOM=1 \
+  ./sim --gtest_filter=PIMKernelFixture.conv
+```
 
 Run the same distributed convolution without NoM:
 
+Performance:
 ```bash
-env -u PIM_CONV_NOM PIM_CONV_D=64 PIM_CONV_H=224 PIM_CONV_W=224 \
+PIM_CONV_D=64 PIM_CONV_H=224 PIM_CONV_W=224 \
   ./sim --gtest_filter=PIMBenchFixture.conv
+```
+Functionality:
+```bash
+PIM_CONV_D=64 PIM_CONV_H=224 PIM_CONV_W=224 \
+  ./sim --gtest_filter=PIMKernelFixture.conv
 ```
 
 **`PIM_CONV_NOM` is a presence flag:** setting it to `0` also enables NoM. Unset it to disable NoM.
@@ -138,7 +148,7 @@ env -u PIM_CONV_NOM PIM_CONV_D=64 PIM_CONV_H=224 PIM_CONV_W=224 \
 
 The benchmark uses [system_hbm_64ch.ini](system_hbm_64ch.ini), including its `NUM_CHANS` setting. These simulated channels correspond to the simulator's independently controlled pseudo-channels. The kernel checks several layout constraints, including positive width divisible by 28, working-channel count divisible by `width / 28`, and compatible per-PIM allocation. These checks do not establish general shape support.
 
-The performance benchmark constructs its workload from dimensions; generating reference `.npy` files is not required for this path. The existing data generator and `KernelTest` path concern functional testing, which remains incomplete.
+The performance benchmark constructs its workload from dimensions; generating reference `.npy` files is not required for this path.
 
 To inspect available benchmark names:
 
