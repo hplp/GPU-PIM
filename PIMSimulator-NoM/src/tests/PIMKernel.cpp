@@ -301,7 +301,7 @@ ConvTensor PIMKernel::describeConvTensor(unsigned depth, unsigned height, unsign
     const auto p = getConvPlacement(height, width, num_pim_chans_,
                                      num_pim_blocks_ * num_pim_ranks_);
     const unsigned end_row = begin_row + (depth / 64) * p.rows_per_pim;
-    if (end_row < begin_row || end_row > pim_abmr_ra_)
+    if (end_row < begin_row || end_row > data_row_limit_)
         throw std::invalid_argument("CONV tensor overlaps reserved DRAM rows");
     return {depth, height, width, begin_row, end_row, p.active_channels};
 }
@@ -324,8 +324,7 @@ ConvTensor PIMKernel::loadConvTensor(NumpyBurstType& data, unsigned begin_row,
     return tensor;
 }
 
-ConvLayerResult PIMKernel::executeConvLayer(NumpyBurstType& weights, const ConvTensor& input,
-                                            bool use_nom)
+ConvLayerResult PIMKernel::describeConvLayer(const NumpyBurstType& weights, const ConvTensor& input) const
 {
     const auto expected = describeConvTensor(input.depth, input.height, input.width, input.begin_row);
     if (input.end_row != expected.end_row || input.active_channels != expected.active_channels)
@@ -335,14 +334,53 @@ ConvLayerResult PIMKernel::executeConvLayer(NumpyBurstType& weights, const ConvT
         throw std::invalid_argument("CONV requires matching input depth and 3x3 weights");
     const auto output = describeConvTensor(weights.bShape[0], input.height, input.width, input.end_row);
     const unsigned scratch_end = output.end_row + 3 * (output.end_row - output.begin_row);
-    if (scratch_end < output.end_row || scratch_end > pim_abmr_ra_)
+    if (scratch_end < output.end_row || scratch_end > data_row_limit_)
         throw std::invalid_argument("CONV scratch overlaps reserved DRAM rows");
+    return {output, scratch_end};
+}
+
+ConvLayerResult PIMKernel::executeConvLayer(NumpyBurstType& weights, const ConvTensor& input,
+                                            bool use_nom)
+{
+    const auto layer = describeConvLayer(weights, input);
     NumpyBurstType metadata;
     metadata.bShape = {input.depth / 16, input.height, input.width};
     unsigned end_row = 0;
     executeConv(&weights, &metadata, end_row, input.end_row,
                 num_pim_chans_ - input.active_channels, input.begin_row, use_nom);
-    return {output, scratch_end};
+    return layer;
+}
+
+VGGBlockResult PIMKernel::describeVggBlock(const vector<NumpyBurstType>& weights,
+                                          const ConvTensor& input) const
+{
+    if (weights.empty()) throw std::invalid_argument("A VGG block needs at least one convolution");
+    vector<ConvTensor> activations;
+    auto current = input;
+    unsigned extent = input.end_row;
+    for (const auto& weight : weights)
+    {
+        const auto layer = describeConvLayer(weight, current);
+        current = layer.output;
+        activations.push_back(current);
+        extent = std::max(extent, layer.scratch_end_row);
+    }
+    const auto output = describeMaxPool(current);
+    return {activations, output, std::max(extent, output.end_row)};
+}
+
+VGGBlockResult PIMKernel::executeVggBlock(vector<NumpyBurstType>& weights, const ConvTensor& input)
+{
+    // Validate all stages before queueing anything; no intermediate host reads.
+    auto result = describeVggBlock(weights, input);
+    auto current = input;
+    for (size_t i = 0; i < weights.size(); ++i)
+    {
+        current = executeConvLayer(weights[i], current, false).output;
+        result.conv_outputs[i] = current;
+    }
+    result.output = executeMaxPool(current);
+    return result;
 }
 
 void PIMKernel::readConvTensor(const ConvTensor& tensor, BurstType* destination)
@@ -364,8 +402,7 @@ PoolTensor PIMKernel::describeMaxPool(const ConvTensor& input, unsigned output_b
     if (output_begin_row == UINT32_MAX) output_begin_row = input.end_row;
     const uint64_t end = uint64_t(output_begin_row) + (input.end_row - input.begin_row) / 2;
     // Row bit 13 selects reserved/control space and is masked during PIM reads.
-    const uint64_t data_row_limit = 1u << 13;
-    if (input.end_row > data_row_limit || end > data_row_limit ||
+    if (input.end_row > data_row_limit_ || end > data_row_limit_ ||
         (output_begin_row < input.end_row && end > input.begin_row))
         throw std::invalid_argument("Pooling destination overlaps input or reserved rows");
     return {input, output_begin_row, static_cast<unsigned>(end)};

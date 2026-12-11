@@ -324,6 +324,130 @@ These measurements include kernel setup and execution, exclude upload/readback,
 and use the MAX timing assumption above. They are not speedups against another
 pooling implementation.
 
+## Configurable VGG-style blocks (non-NoM)
+
+`executeVggBlock(weights, input)` executes one or more existing 3×3 Conv→ReLU
+stages followed by the existing 2×2/stride-2 max pooling kernel. The default
+functional workload is the VGG13-style sequence **64→64→64**, at 224×224,
+producing 64×112×112 output. This uses the project's existing bias-free
+convolution semantics. It is a block workload, not a complete trained network.
+
+A channel sequence contains the input depth followed by the output depth of
+each convolution. Two, three, and four convolutions can represent VGG13/16/19
+block depths; early blocks in VGG16/19 can also contain two convolutions. Channel
+expansion/reduction is supported between stages within the existing placement
+constraints. Three-channel input and unsupported spatial dimensions remain
+outside scope. Pooled output is still the terminal block layout: feeding another
+block requires the previously deferred pooled-output layout preparation.
+
+### Reuse and memory lifetime
+
+The runner is a composition of `executeConvLayer(..., false)` and
+`executeMaxPool()`. It adds no ISA instructions, separate ReLU pass, intermediate
+host reload, or alternate convolution/pooling implementation. Single-layer,
+multi-layer, and block tests therefore use the same microcode, placement, and
+transaction schedulers.
+
+`describeConvLayer()` is shared by single-layer execution and block preflight.
+`describeVggBlock()` checks every stage and the full workspace before queueing
+block transactions. Data row bounds use one kernel constant consistent with
+PIMRank's reserved row bit 13. Outputs append after their input; later stages
+reuse dead convolution scratch while retaining earlier activation interiors.
+The result contains intermediate `ConvTensor` descriptors, final `PoolTensor`,
+and the highest exclusive workspace row. These are metadata; buffers for input,
+weights, and host readback must remain alive until queued transactions drain.
+
+```cpp
+auto input = kernel->loadConvTensor(input_data);
+auto block = kernel->executeVggBlock(weights, input);
+std::vector<BurstType> output(block.output.burstCount());
+kernel->readMaxPool(block.output, output.data());
+kernel->runPIM();
+```
+
+### File-backed functional test
+
+```bash
+python3 data/vgg/gen_vgg_block.py
+scons NO_STORAGE=0 NO_LIBRARY=1
+env -u PIM_CONV_NOM ./sim --gtest_filter=PIMKernelFixture.vgg_block
+```
+
+The generator defaults to `data/vgg/` and writes `input.npy`, one `weight_N.npy`
+and `conv_N_output.npy` per convolution, final pooled `output.npy`, a machine
+manifest `block.txt`, and human-readable `metadata.json`. All tensors are FP16;
+activations use CHW and weights OIHW. The manifest first line is
+`input_channels height width convolution_count`, followed by the output channel
+counts. Missing, mismatched, or unsupported stages fail explicitly.
+
+The single-convolution, pooling, and VGG generators share the independent NumPy
+references in `data/cnn_reference.py`. VGG weights use fan-in scaling to keep
+synthetic deeper blocks well-conditioned; references accumulate convolution in
+FP32, apply ReLU, and convert to FP16 after each stage. Pooling selects FP16
+values exactly. Seed defaults to 1113.
+
+For a four-convolution example with changing channels:
+
+```bash
+python3 data/vgg/gen_vgg_block.py --channels 64 128 64 128 64 \
+  --height 8 --width 28 --directory data/vgg/custom_four
+env -u PIM_CONV_NOM PIM_VGG_DATA_DIR=data/vgg/custom_four \
+  ./sim --gtest_filter=PIMKernelFixture.vgg_block
+```
+
+The test reads the shape/channel sequence from that directory. It executes the
+whole block before reading validation checkpoints; these host reads are not
+part of block execution. Every intermediate and final tensor is checked against
+the saved reference. In addition to the existing convolution comparator, VGG
+checks require finite error and `abs_error <= 0.005 + 0.02*abs(reference)` and
+report maximum absolute error and RMSE per stage. Pooling is also compared
+bit-for-bit against a CPU max over the **actual** final convolution activations,
+separating pooling correctness from convolution accumulation differences.
+
+`PIMVggBlock.*` contains exact three-/four-convolution channel-change tests and
+preflight checks that invalid later stages queue no execution transactions.
+These tests use the existing one-channel configuration for short runtimes.
+
+### Corresponding block timing
+
+After validating the matching workload:
+
+```bash
+scons NO_STORAGE=1 NO_LIBRARY=1
+env -u PIM_CONV_NOM ./sim --gtest_filter=PIMProjectBench.vgg_block
+```
+
+The same block runner measures raw cycles with input assumed resident and no
+host checkpoints/readback. It includes all existing convolution phases,
+intermediate halo preparation, fused ReLU writeback, pooling, microcode
+programming, and mode transitions. `PIM_VGG_DATA_DIR` selects the same manifest
+as functional simulation; timing reads only the manifest, not numerical arrays.
+Without a directory override, `PIM_VGG_CHANNELS` is a comma-separated channel
+list (default `64,64,64`) and `PIM_VGG_H/W` default to 224. If a directory is
+provided its manifest takes precedence. `PIM_VGG_INPUT_ROW` selects the timing
+input base row (default 0). `PIM_SYSTEM_CONFIG` selects hardware configuration
+as in the single-layer tests. Use matching configuration for correctness and
+timing comparisons. The existing convolution sweep scripts remain single-layer
+runners.
+
+### Block validation
+
+Storage-enabled functional simulation passed the default two-convolution
+64→64→64 block at 224×224, producing 64×112×112. The largest absolute
+intermediate error against the independent NumPy reference was 0.001404;
+pooling matched the actual final convolution output bit for bit.
+Dense three- and four-convolution cases at 8×28 also passed, including
+64→128→64→128 and 64→128→64→128→64 channel sequences. Separate exact
+tests cover these depths and nonzero input placement. The ten-test block,
+pooling, indexing, and placement regression bundle passed, as did the existing
+standalone convolution fixture at 64×8×28.
+
+The matching three- and four-convolution non-NoM performance cases measured
+2,177,030 and 2,891,942 cycles respectively, with `system_hbm_1ch.ini`, input
+row 0, and `NO_STORAGE=1`. This is
+resident block execution including kernel setup, excluding host input upload
+and result readback; it is not a speedup measurement.
+
 ## Building and running
 
 Run all commands below from **`PIMSimulator-NoM`**, not the enclosing gem5 repository:
@@ -554,7 +678,7 @@ The benchmark's printed `Speed-up` instead divides its non-PIM cycle count by it
 
 ## Current scope and future work
 
-The current scope includes non-NoM convolution with final-writeback ReLU, standalone max pooling, and resident layer-composition tests. End-to-end performance evaluation of a complete sequence remains to be completed:
+The current scope includes non-NoM convolution with final-writeback ReLU, standalone max pooling, and configurable resident VGG-style blocks. Broader workload/baseline evaluation remains to be completed for sequences such as:
 
 ```text
 Conv → ReLU → Conv → ReLU → MaxPool

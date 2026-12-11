@@ -1,0 +1,31 @@
+{
+  "channels": [
+    64,
+    64,
+    64
+  ],
+  "height": 224,
+  "width": 224,
+  "convolutions": 2,
+  "seed": 1113,
+  "dtype": "float16",
+  "layout": "CHW",
+  "bias": false,
+  "convolution": {
+    "kernel": 3,
+    "stride": 1,
+    "padding": 1,
+    "relu": true
+  },
+  "pooling": {
+    "kernel": 2,
+    "stride": 2,
+    "padding": 0
+  },
+  "output_shape": [
+    64,
+    112,
+    112
+  ],
+  "reference": "FP32 convolution accumulation, FP16 after each Conv+ReLU; exact finite max pooling"
+}

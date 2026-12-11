@@ -507,6 +507,8 @@ struct NumpyBurstType
     void loadFp16Ker(string filename)
     {
         npy::LoadArrayFromNumpy(filename, shape, u16Data);
+        if (shape.size() != 4 || !shape[0] || !shape[1] || !shape[2] || !shape[3])
+            throw std::invalid_argument("FP16 kernel files require a nonempty OIHW shape");
         loadTobShapeCustom(1, (double)16);
         for (int m = 0; m < shape[0]; m++)
         {

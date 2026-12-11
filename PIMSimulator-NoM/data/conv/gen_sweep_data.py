@@ -3,6 +3,9 @@ import argparse
 from pathlib import Path
 
 import numpy as np
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from cnn_reference import conv_relu_reference, maxpool_reference
 
 
 def generate(depth, height, width, outputs, seed, directory):
@@ -10,14 +13,7 @@ def generate(depth, height, width, outputs, seed, directory):
     # Keep FP16 accumulation error small without suppressing negative inputs.
     activation = (rng.standard_normal((depth, height, width)) * 0.125).astype(np.float16)
     weights = (rng.standard_normal((outputs, depth, 3, 3)) * 0.125).astype(np.float16)
-    padded = np.pad(activation.astype(np.float32), ((0, 0), (1, 1), (1, 1)))
-    reference = np.zeros((outputs, height, width), dtype=np.float32)
-    for ky in range(3):
-        for kx in range(3):
-            reference += np.einsum(
-                'oc,chw->ohw', weights[:, :, ky, kx].astype(np.float32),
-                padded[:, ky:ky + height, kx:kx + width], optimize=True)
-    reference = np.maximum(reference, 0).astype(np.float16)
+    reference = conv_relu_reference(activation, weights)
     directory.mkdir(parents=True, exist_ok=True)
     np.save(directory / 'input.npy', activation)
     np.save(directory / 'weight.npy', weights)

@@ -165,6 +165,13 @@ class PIMKernelFixture : public testing::Test
         return result;
     }
 
+    void expectBurstAccuracy(const BurstType* actual, size_t count, const NumpyBurstType& expected)
+    {
+        ASSERT_EQ(count, expected.bData.size());
+        for (size_t i = 0; i < count; ++i)
+            EXPECT_FP16_BST_EQ(actual[i], expected.bData[i]);
+    }
+
     void expectAccuracy(KernelType kn_type, int num_tests, NumpyBurstType precalculated_result,
                         uint32_t stride = 16)
     {
@@ -185,10 +192,7 @@ class PIMKernelFixture : public testing::Test
             case KernelType::MUL:
             case KernelType::RELU:
             {
-                for (int i = 0; i < num_tests; i++)
-                {
-                    EXPECT_FP16_BST_EQ(result_[i], precalculated_result.getBurst(i));
-                }
+                expectBurstAccuracy(result_, num_tests, precalculated_result);
                 return;
             }
             default:

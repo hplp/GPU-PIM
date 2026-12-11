@@ -222,7 +222,7 @@ NumpyBurstType makeBlockTestActivation(unsigned depth, unsigned height, unsigned
     return data;
 }
 
-NumpyBurstType makeBlockTestWeights(unsigned input_depth, unsigned output_depth)
+NumpyBurstType makeBlockTestWeights(unsigned input_depth, unsigned output_depth, bool center_only = false)
 {
     NumpyBurstType weights;
     weights.shape = {output_depth, input_depth, 3, 3};
@@ -234,13 +234,14 @@ NumpyBurstType makeBlockTestWeights(unsigned input_depth, unsigned output_depth)
         for (unsigned ky = 0; ky < 3; ++ky)
             for (unsigned kx = 0; kx < 3; ++kx)
             {
+                if (center_only && (ky != 1 || kx != 1)) continue;
                 unsigned ic = (c + 17) % input_depth;
                 weights.getBurst(c, ic / 16, ky, kx).fp16Data_[ic % 16] = fp16(1);
             }
     return weights;
 }
 
-NumpyBurstType referenceBlockTestLayer(NumpyBurstType& input, unsigned output_depth)
+NumpyBurstType referenceBlockTestLayer(NumpyBurstType& input, unsigned output_depth, bool center_only = false)
 {
     const unsigned height = input.bShape[1], width = input.bShape[2];
     const unsigned input_depth = input.bShape[0] * 16;
@@ -254,6 +255,7 @@ NumpyBurstType referenceBlockTestLayer(NumpyBurstType& input, unsigned output_de
                 for (int dy = -1; dy <= 1; ++dy)
                     for (int dx = -1; dx <= 1; ++dx)
                     {
+                        if (center_only && (dy || dx)) continue;
                         int yy = int(y) + dy, xx = int(x) + dx;
                         if (yy >= 0 && yy < int(height) && xx >= 0 && xx < int(width))
                             sum += float(input.getBurst(ic / 16, yy, xx).fp16Data_[ic % 16]);
@@ -645,3 +647,146 @@ TEST(MaxPoolInstructionTest, LaneWiseMaximumNumberSemantics)
     EXPECT_EQ(a.u16Data_[5], 0x7e00);
     EXPECT_EQ(a.u16Data_[6], 0x7c00);
 }
+
+TEST_F(PIMKernelFixture, vgg_block)
+{
+    testStatsClear();
+#ifdef NO_STORAGE
+    FAIL() << "Functional VGG blocks require NO_STORAGE=0";
+#else
+    const char* override_dir = std::getenv("PIM_VGG_DATA_DIR");
+    const string directory = override_dir ? override_dir : "data/vgg";
+    const auto config = readVggBlockConfig(directory);
+    auto weights = vggWeightMetadata(config);
+    vector<NumpyBurstType> references(weights.size());
+    NumpyBurstType data, expected;
+    data.loadFp16Act(directory + "/input.npy");
+    ASSERT_EQ(data.shape, (vector<unsigned long>{config.channels.front(), config.height, config.width}));
+    for (size_t i = 0; i < weights.size(); ++i)
+    {
+        const auto expected_shape = weights[i].shape;
+        weights[i] = NumpyBurstType();
+        weights[i].loadFp16Ker(directory + "/weight_" + std::to_string(i) + ".npy");
+        ASSERT_EQ(weights[i].shape, expected_shape);
+        references[i].loadFp16Act(directory + "/conv_" + std::to_string(i) + "_output.npy");
+        ASSERT_EQ(references[i].shape, (vector<unsigned long>{config.channels[i+1], config.height, config.width}));
+    }
+    expected.loadFp16Act(directory + "/output.npy");
+    ASSERT_EQ(expected.shape, (vector<unsigned long>{config.channels.back(), config.height / 2, config.width / 2}));
+    auto kernel = make_pim_kernel();
+    const auto input = kernel->loadConvTensor(data);
+    const auto block = kernel->executeVggBlock(weights, input);
+    vector<BurstType> actual(block.output.burstCount());
+    kernel->readMaxPool(block.output, actual.data());
+    // Checkpoints are read only after the entire block has been scheduled.
+    // No intermediate readback/reload participates in block execution.
+    vector<vector<BurstType>> checkpoints(weights.size());
+    for (size_t i = 0; i < checkpoints.size(); ++i)
+    {
+        checkpoints[i].resize(block.conv_outputs[i].burstCount());
+        kernel->readConvTensor(block.conv_outputs[i], checkpoints[i].data());
+    }
+    kernel->runPIM();
+    auto compare = [&](const vector<BurstType>& values, const NumpyBurstType& reference, const string& stage) {
+        SCOPED_TRACE(stage);
+        expectBurstAccuracy(values.data(), values.size(), reference);
+        double squared_error = 0, max_error = 0;
+        for (size_t i = 0; i < values.size(); ++i)
+            for (unsigned lane = 0; lane < 16; ++lane)
+            {
+                double error = std::abs(double(float(values[i].fp16Data_[lane])) -
+                                        double(float(reference.bData[i].fp16Data_[lane])));
+                ASSERT_TRUE(std::isfinite(error));
+                ASSERT_LE(error, 0.005 + 0.02 * std::abs(double(float(reference.bData[i].fp16Data_[lane]))))
+                    << "burst=" << i << " lane=" << lane;
+                squared_error += error * error;
+                max_error = std::max(max_error, error);
+            }
+        std::cout << stage << ": max_abs_error=" << max_error
+                  << " rmse=" << std::sqrt(squared_error / (values.size() * 16)) << std::endl;
+    };
+    for (size_t i = 0; i < checkpoints.size(); ++i)
+        compare(checkpoints[i], references[i], "conv_relu_" + std::to_string(i));
+    compare(actual, expected, "block_output");
+    // Isolate exact pooling correctness from convolution's FP16 accumulation error.
+    NumpyBurstType last_actual;
+    last_actual.bShape = {config.channels.back() / 16, config.height, config.width};
+    last_actual.bData = std::move(checkpoints.back());
+    const auto exact_pool = referencePool(last_actual);
+    for (size_t i = 0; i < actual.size(); ++i)
+        for (unsigned lane = 0; lane < 16; ++lane)
+            ASSERT_EQ(actual[i].u16Data_[lane], exact_pool[i].u16Data_[lane]) << "pool burst=" << i;
+    std::cout << "VGG_BLOCK_CONVOLUTIONS=" << weights.size()
+              << " OUTPUT=" << block.output.depth() << "x" << block.output.height() << "x" << block.output.width()
+              << " WORKSPACE_END_ROW=" << block.workspace_end_row << std::endl;
+#endif
+}
+
+#ifndef NO_STORAGE
+TEST(PIMVggBlock, PreflightRejectsInvalidStagesBeforeExecution)
+{
+    PIMTestConfig memory_config;
+    memory_config.system_file = "system_hbm_1ch.ini";
+    memory_config.memory_mb = 512;
+    auto memory = makeTestMemory(memory_config);
+    auto kernel = makeTestKernel(memory);
+    const auto input = kernel->describeConvTensor(64, 8, 28, 11);
+    vector<NumpyBurstType> empty;
+    EXPECT_THROW(kernel->executeVggBlock(empty, input), std::invalid_argument);
+    VGGBlockConfig shape;
+    shape.height = 8; shape.width = 28; shape.channels = {64, 128, 64};
+    auto weights = vggWeightMetadata(shape);
+    weights[1].bShape[1] = 4; // Second layer incorrectly expects 64 rather than 128 channels.
+    EXPECT_THROW(kernel->executeVggBlock(weights, input), std::invalid_argument);
+    weights = vggWeightMetadata(shape);
+    const auto near_reserved = kernel->describeConvTensor(64, 8, 28, 8180);
+    EXPECT_THROW(kernel->executeVggBlock(weights, near_reserved), std::invalid_argument);
+    EXPECT_EQ(kernel->getCycle(), 0u);
+    EXPECT_FALSE(memory->hasPendingTransactions());
+}
+#endif
+
+#ifndef NO_STORAGE
+TEST(PIMVggBlock, ThreeAndFourConvolutionsWithChannelChanges)
+{
+    for (const auto& channels : {vector<unsigned>{64, 128, 64, 128}, vector<unsigned>{64, 128, 64, 128, 64}})
+    {
+        SCOPED_TRACE(channels.size() - 1);
+        PIMTestConfig config;
+        config.system_file = "system_hbm_1ch.ini";
+        config.memory_mb = 512;
+        auto kernel = makeTestKernel(makeTestMemory(config));
+        auto data = makeBlockTestActivation(channels.front(), 8, 28);
+        vector<NumpyBurstType> weights, references;
+        auto current_reference = data;
+        for (size_t i = 1; i < channels.size(); ++i)
+        {
+            weights.push_back(makeBlockTestWeights(channels[i-1], channels[i], true));
+            current_reference = referenceBlockTestLayer(current_reference, channels[i], true);
+            references.push_back(current_reference);
+        }
+        const auto expected = referencePool(current_reference);
+        const auto input = kernel->loadConvTensor(data, 11);
+        const auto block = kernel->executeVggBlock(weights, input);
+        ASSERT_EQ(block.conv_outputs.size(), weights.size());
+        vector<BurstType> actual(block.output.burstCount());
+        kernel->readMaxPool(block.output, actual.data());
+        vector<vector<BurstType>> checkpoints(weights.size());
+        for (size_t i = 0; i < checkpoints.size(); ++i)
+        {
+            checkpoints[i].resize(block.conv_outputs[i].burstCount());
+            kernel->readConvTensor(block.conv_outputs[i], checkpoints[i].data());
+            EXPECT_EQ(block.conv_outputs[i].begin_row, i ? block.conv_outputs[i-1].end_row : input.end_row);
+        }
+        kernel->runPIM();
+        for (size_t stage = 0; stage < checkpoints.size(); ++stage)
+            for (size_t i = 0; i < checkpoints[stage].size(); ++i)
+                for (unsigned lane = 0; lane < 16; ++lane)
+                    ASSERT_EQ(checkpoints[stage][i].u16Data_[lane], references[stage].bData[i].u16Data_[lane])
+                        << "stage=" << stage << " burst=" << i;
+        for (size_t i = 0; i < actual.size(); ++i)
+            for (unsigned lane = 0; lane < 16; ++lane)
+                ASSERT_EQ(actual[i].u16Data_[lane], expected[i].u16Data_[lane]);
+    }
+}
+#endif

@@ -4,6 +4,9 @@ import json
 from pathlib import Path
 
 import numpy as np
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from cnn_reference import conv_relu_reference, maxpool_reference
 
 
 def generate(depth, height, width, seed, directory, relu_input=False):
@@ -15,7 +18,7 @@ def generate(depth, height, width, seed, directory, relu_input=False):
         activation = np.maximum(activation, np.float16(0))
     # Axes are C, output_y, window_y, output_x, window_x. No padding or ReLU
     # belongs to pooling itself. MAX only selects existing FP16 values.
-    reference = activation.reshape(depth, height // 2, 2, width // 2, 2).max(axis=(2, 4))
+    reference = maxpool_reference(activation)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     np.save(directory / 'input.npy', np.ascontiguousarray(activation))

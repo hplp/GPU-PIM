@@ -96,6 +96,34 @@ TEST(PIMProjectBench, maxpool)
     std::cout << "PIM_PROJECT_MAXPOOL_CYCLES=" << cycles << std::endl;
 }
 
+TEST(PIMProjectBench, vgg_block)
+{
+#ifndef NO_STORAGE
+    FAIL() << "Project VGG block timing requires NO_STORAGE=1";
+    return;
+#endif
+    ASSERT_EQ(std::getenv("PIM_CONV_NOM"), nullptr) << "Project benchmark must run without NoM";
+    const auto config = vggBenchmarkConfig();
+    auto weights = vggWeightMetadata(config);
+    auto kernel = makeTestKernel(makeTestMemory());
+    const auto input = kernel->describeConvTensor(config.channels.front(), config.height, config.width,
+                                                  getEnvUnsigned("PIM_VGG_INPUT_ROW", 0));
+    const auto block = kernel->executeVggBlock(weights, input);
+    kernel->runPIM();
+    const auto cycles = kernel->getCycle();
+    ASSERT_GT(cycles, 0u);
+    RecordProperty("pim_cycles", std::to_string(cycles));
+    RecordProperty("convolutions", std::to_string(weights.size()));
+    RecordProperty("input_depth", std::to_string(input.depth));
+    RecordProperty("input_height", std::to_string(input.height));
+    RecordProperty("input_width", std::to_string(input.width));
+    RecordProperty("output_depth", std::to_string(block.output.depth()));
+    RecordProperty("workspace_end_row", std::to_string(block.workspace_end_row));
+    std::cout << "VGG_BLOCK_CONVOLUTIONS=" << weights.size()
+              << " OUTPUT=" << block.output.depth() << "x" << block.output.height() << "x" << block.output.width()
+              << " PIM_PROJECT_VGG_CYCLES=" << cycles << std::endl;
+}
+
 TEST_F(PIMBenchFixture, gemv)
 {
     setPIMBenchTestCase(KernelType::GEMV, 4096, 4096);  // (KernelType, out_vec, in_vec)

@@ -18,6 +18,8 @@
 #include <stdexcept>
 
 #include <iostream>
+#include <fstream>
+#include <sstream>
 #include <memory>
 #include <string>
 
@@ -47,6 +49,72 @@ inline shared_ptr<MultiChannelMemorySystem> makeTestMemory(const PIMTestConfig& 
 inline shared_ptr<PIMKernel> makeTestKernel(shared_ptr<MultiChannelMemorySystem> memory)
 {
     return make_shared<PIMKernel>(memory, getConfigParam(UINT, "NUM_CHANS"), 1);
+}
+
+struct VGGBlockConfig
+{
+    unsigned height = 224, width = 224;
+    vector<unsigned> channels{64, 64, 64}; // input, then each convolution output
+};
+
+inline VGGBlockConfig readVggBlockConfig(const string& directory)
+{
+    std::ifstream stream(directory + "/block.txt");
+    VGGBlockConfig config;
+    unsigned input, layers;
+    if (!(stream >> input >> config.height >> config.width >> layers) ||
+        !input || !config.height || !config.width || !layers || layers > 8192)
+        throw std::invalid_argument("Invalid or missing VGG block.txt; run data/vgg/gen_vgg_block.py");
+    config.channels = {input};
+    for (unsigned i = 0; i < layers; ++i)
+    {
+        unsigned output;
+        if (!(stream >> output) || !output) throw std::invalid_argument("Invalid VGG channel sequence");
+        config.channels.push_back(output);
+    }
+    string extra;
+    if (stream >> extra) throw std::invalid_argument("Unexpected fields in VGG block.txt");
+    return config;
+}
+
+inline VGGBlockConfig vggBenchmarkConfig()
+{
+    if (const char* directory = std::getenv("PIM_VGG_DATA_DIR")) return readVggBlockConfig(directory);
+    VGGBlockConfig config;
+    auto positive = [](const string& text) -> unsigned {
+        size_t consumed = 0;
+        auto value = std::stoul(text, &consumed);
+        if (!value || value > UINT32_MAX || consumed != text.size())
+            throw std::invalid_argument("Invalid VGG dimension/channel count");
+        return static_cast<unsigned>(value);
+    };
+    if (const char* value = std::getenv("PIM_VGG_H")) config.height = positive(value);
+    if (const char* value = std::getenv("PIM_VGG_W")) config.width = positive(value);
+    if (const char* value = std::getenv("PIM_VGG_CHANNELS"))
+    {
+        string sequence(value), token;
+        if (sequence.empty() || sequence.back() == ',') throw std::invalid_argument("Invalid VGG channel list");
+        std::istringstream stream(sequence);
+        config.channels.clear();
+        while (std::getline(stream, token, ',')) config.channels.push_back(positive(token));
+    }
+    if (config.channels.size() < 2) throw std::invalid_argument("VGG block needs at least one convolution");
+    return config;
+}
+
+inline vector<NumpyBurstType> vggWeightMetadata(const VGGBlockConfig& config)
+{
+    if (config.channels.size() < 2) throw std::invalid_argument("VGG block needs at least one convolution");
+    vector<NumpyBurstType> weights(config.channels.size() - 1);
+    for (size_t i = 0; i < weights.size(); ++i)
+    {
+        if (!config.channels[i] || config.channels[i] % 64 ||
+            !config.channels[i+1] || config.channels[i+1] % 64)
+            throw std::invalid_argument("VGG channels must be positive multiples of 64");
+        weights[i].shape = {config.channels[i+1], config.channels[i], 3, 3};
+        weights[i].bShape = {config.channels[i+1], config.channels[i] / 16, 3, 3};
+    }
+    return weights;
 }
 
 class basicFixture : public testing::Test

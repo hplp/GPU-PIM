@@ -56,6 +56,15 @@ struct PoolTensor
     size_t burstCount() const { return input_layout.burstCount() / 4; }
 };
 
+// Sequential Conv+ReLU stages followed by terminal max pooling. Metadata only;
+// intermediate activation interiors remain resident and can be read for validation.
+struct VGGBlockResult
+{
+    vector<ConvTensor> conv_outputs;
+    PoolTensor output;
+    unsigned workspace_end_row;
+};
+
 class PIMKernel
 {
   public:
@@ -123,6 +132,9 @@ class PIMKernel
                                   unsigned begin_row = 0) const;
     ConvTensor loadConvTensor(NumpyBurstType& data, unsigned begin_row = 0,
                               bool skip_allocation = false);
+    ConvLayerResult describeConvLayer(const NumpyBurstType& weights, const ConvTensor& input) const;
+    VGGBlockResult describeVggBlock(const vector<NumpyBurstType>& weights, const ConvTensor& input) const;
+    VGGBlockResult executeVggBlock(vector<NumpyBurstType>& weights, const ConvTensor& input);
     ConvLayerResult executeConvLayer(NumpyBurstType& weights, const ConvTensor& input,
                                      bool use_nom = false);
     // Destination must have burstCount() entries and remain alive until runPIM().
@@ -201,6 +213,7 @@ class PIMKernel
     vector<int> pim_ranks_;
     PIMMode mode_;
     shared_ptr<MultiChannelMemorySystem> mem_;
+    static constexpr unsigned data_row_limit_ = 1u << 13; // PIMRank reserves/masks row bit 13.
     const uint32_t pim_reg1_ra_ = 0x37ff;
     const uint32_t pim_reg2_ra_ = 0x3fff;
     const uint32_t pim_abmr_ra_ = 0x27ff;
