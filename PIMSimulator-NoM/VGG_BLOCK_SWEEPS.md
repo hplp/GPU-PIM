@@ -122,8 +122,8 @@ but labeled `not_checked`; use the validated workflow for report results.
 Use `--suite models` for the seven distinct supported model shapes plus the five
 fake block variants, or `--suite synthetic` for the fourteen synthetic/adapted cases. Functional sweeps create
 full per-stage NumPy reference files and can take substantial time and disk
-space; performance sweeps need no activation/weight `.npy` files. Every case
-runs sequentially; no full sweep was launched during script development.
+space; performance sweeps need no activation/weight `.npy` files. Cases run sequentially; full canonical-depth runs can take substantially longer
+than the reduced-depth development checks.
 
 Run just the new block-4 cases (same selection works in functional mode):
 
@@ -202,8 +202,10 @@ runs also retain the generated input, weights, stage outputs and seed.
 - `active_channels` and `channel_utilization` retain the effect of idle
   channels within each configured group. Do not additionally divide by the
   active-channel fraction: that would assume a packing scheme not simulated.
-- `convolution_macs` counts dense 3x3 MACs, including padded positions; it
-  excludes ReLU and pooling operations. One MAC is one multiply-accumulate.
+- `convolution_macs` counts dense 3x3 MAC positions over the logical H/W,
+  including zero-padding taps at image boundaries. `executed_convolution_macs`
+  additionally includes storage-only rows for logical 28x28. Both exclude ReLU
+  and pooling operations. One MAC is one multiply-accumulate.
 - No internal convolution-subphase timing or separate pooling contribution is
   inferred from the combined block-execution measurement.
 
@@ -235,29 +237,10 @@ readbacks are part of performance timing or counts.
 The sweep requires timing schema 2 and checks phase cycle/count sums. Rebuild
 an older simulator rather than mixing old block-only output with these results.
 
-Padded-path validation passed exact boundary-isolation tests for two, three
-and four convolutions with channel changes, nonzero base placement, and
-deliberately nonzero storage beyond the logical input. Dense 64→64→64 at
-28x28 also passed the independent per-stage reference checks and exact pooling;
-its maximum error was 0.001221. The matching one-channel performance smoke
-measured 8,612 input-write cycles, 2,882,268 block cycles and 1,679 output-read
-cycles (2,892,559 total), including 896 padding-zero writes. Logical upload
-and readback were 3,136 writes and 784 reads. These are reduced-depth smoke
-results, not canonical 256→512 block-4 timings. Canonical two/three/four-layer
-plans passed allocation checks, signed standalone pooling at 28x28 passed,
-and the ten-test existing convolution/pooling/block regression bundle passed.
-The full canonical block-4 simulation sweep has not been run here.
-
-The schema-2 end-to-end smoke test (64→64→64, 8x28, one configured channel,
-input row 0) passed functional validation and measured 2,204 input-write cycles,
-731,148 block cycles, and 491 output-read cycles: 733,843 total. Input traffic
-was 896 writes and final output traffic was 224 reads, matching the tensor
-sizes exactly. Block host data traffic was 1,472 reads and 11,264 writes;
-including control/PIM triggers, block request counts were 133,104 reads and
-13,127 writes. Phase and per-tag sums were checked, and malformed timing/count
-reports were rejected. The ten-test functional regression bundle, including
-request-counter overload/drain checks and exact three/four-layer block tests,
-also passed. This smoke test is not a result for the full report sweep.
+Recorded functional checks and development timing examples are documented in
+[KERNEL_REFERENCE.md](KERNEL_REFERENCE.md#padded-and-phased-timing-checks).
+Use each run's own functional summary and configuration as evidence for report
+results; the development examples do not certify every catalog case.
 
 For the report, show canonical model-shape latency separately from synthetic
 scaling. Compare depth 2/3/4 within each synthetic size, and report configured
