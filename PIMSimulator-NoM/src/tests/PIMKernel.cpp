@@ -303,7 +303,7 @@ ConvTensor PIMKernel::describeConvTensor(unsigned depth, unsigned height, unsign
     const unsigned end_row = begin_row + (depth / 64) * p.rows_per_pim;
     if (end_row < begin_row || end_row > data_row_limit_)
         throw std::invalid_argument("CONV tensor overlaps reserved DRAM rows");
-    return {depth, height, width, begin_row, end_row, p.active_channels};
+    return {depth, height, width, begin_row, end_row, p.active_channels, convStorageHeight(height, width)};
 }
 
 ConvTensor PIMKernel::loadConvTensor(NumpyBurstType& data, unsigned begin_row,
@@ -325,20 +325,23 @@ ConvTensor PIMKernel::loadConvTensor(NumpyBurstType& data, unsigned begin_row,
 void PIMKernel::writeConvTensor(const ConvTensor& tensor, BurstType* source)
 {
     const auto expected = describeConvTensor(tensor.depth, tensor.height, tensor.width, tensor.begin_row);
-    if (tensor.end_row != expected.end_row || tensor.active_channels != expected.active_channels)
+    if (tensor.end_row != expected.end_row || tensor.active_channels != expected.active_channels ||
+        tensor.storage_height != expected.storage_height)
         throw std::invalid_argument("Invalid convolution upload descriptor");
 #ifndef NO_STORAGE
     if (!source) throw std::invalid_argument("Functional upload needs source data");
 #endif
     visitConvLayout(tensor, [&](uint64_t address, size_t index) {
-        mem_->addTransaction(true, address, "CONV_INPUT", source ? &source[index] : &null_bst_);
+        if (index != SIZE_MAX)
+            mem_->addTransaction(true, address, "CONV_INPUT", source ? &source[index] : &null_bst_);
     });
 }
 
 ConvLayerResult PIMKernel::describeConvLayer(const NumpyBurstType& weights, const ConvTensor& input) const
 {
     const auto expected = describeConvTensor(input.depth, input.height, input.width, input.begin_row);
-    if (input.end_row != expected.end_row || input.active_channels != expected.active_channels)
+    if (input.end_row != expected.end_row || input.active_channels != expected.active_channels ||
+        input.storage_height != expected.storage_height)
         throw std::invalid_argument("CONV input descriptor disagrees with physical placement");
     if (weights.bShape.size() != 4 || weights.bShape[1] * 16 != input.depth ||
         weights.bShape[2] != 3 || weights.bShape[3] != 3)
@@ -355,7 +358,10 @@ ConvLayerResult PIMKernel::executeConvLayer(NumpyBurstType& weights, const ConvT
 {
     const auto layer = describeConvLayer(weights, input);
     NumpyBurstType metadata;
-    metadata.bShape = {input.depth / 16, input.height, input.width};
+    if (use_nom && input.storage_height != input.height)
+        throw std::invalid_argument("Padded convolution is supported only without NoM");
+    clearConvPadding(input);
+    metadata.bShape = {input.depth / 16, input.storage_height, input.width};
     unsigned end_row = 0;
     executeConv(&weights, &metadata, end_row, input.end_row,
                 num_pim_chans_ - input.active_channels, input.begin_row, use_nom);
@@ -398,17 +404,20 @@ void PIMKernel::readConvTensor(const ConvTensor& tensor, BurstType* destination)
 {
     const auto expected = describeConvTensor(tensor.depth, tensor.height, tensor.width, tensor.begin_row);
     if (!destination || tensor.end_row != expected.end_row ||
-        tensor.active_channels != expected.active_channels)
+        tensor.active_channels != expected.active_channels ||
+        tensor.storage_height != expected.storage_height)
         throw std::invalid_argument("Invalid CONV readback descriptor/destination");
     visitConvLayout(tensor, [&](uint64_t address, size_t index) {
-        mem_->addTransaction(false, address, "output", &destination[index]);
+        if (index != SIZE_MAX)
+            mem_->addTransaction(false, address, "output", &destination[index]);
     });
 }
 
 PoolTensor PIMKernel::describeMaxPool(const ConvTensor& input, unsigned output_begin_row) const
 {
     const auto expected = describeConvTensor(input.depth, input.height, input.width, input.begin_row);
-    if (input.end_row != expected.end_row || input.active_channels != expected.active_channels)
+    if (input.end_row != expected.end_row || input.active_channels != expected.active_channels ||
+        input.storage_height != expected.storage_height)
         throw std::invalid_argument("Pooling input disagrees with convolution placement");
     if (output_begin_row == UINT32_MAX) output_begin_row = input.end_row;
     const uint64_t end = uint64_t(output_begin_row) + (input.end_row - input.begin_row) / 2;
@@ -519,7 +528,7 @@ void PIMKernel::visitConvLayout(const ConvTensor& tensor,
     {
         int y1 = 0, y2 = 0; // TODO: Need extra code to support more than 4 bank groups
         int y = 0;
-        while (y2 < tensor.height)
+        while (y2 < tensor.storage_height)
         {   
             for (int z = 0; z < z_count; z += 1)
             {
@@ -536,8 +545,9 @@ void PIMKernel::visitConvLayout(const ConvTensor& tensor,
                         col = (i % 2) * 16 + j + 1;
                         addr = pim_addr_mgr_->addrGenSafe(ch_idx, ra_idx, bg_idx + is_odd, bank_idx,
                                                         row, col);
-                        visit(addr, size_t(4*z + i) * tensor.height * tensor.width +
-                                    y * tensor.width + x + col_shift + j);
+                        visit(addr, y < tensor.height ?
+                                    size_t(4*z + i) * tensor.height * tensor.width +
+                                    y * tensor.width + x + col_shift + j : SIZE_MAX);
 
                     }
                 }
@@ -556,6 +566,19 @@ void PIMKernel::visitConvLayout(const ConvTensor& tensor,
             }
         }
     }
+}
+
+// A padded row can acquire nonzero convolution outputs. Clear it before every
+// convolution so it never becomes a neighbor beyond the logical boundary.
+void PIMKernel::clearConvPadding(const ConvTensor& tensor)
+{
+    if (tensor.storage_height == tensor.height) return;
+    addBarrier(tensor.active_channels);
+    visitConvLayout(tensor, [&](uint64_t address, size_t index) {
+        if (index == SIZE_MAX)
+            mem_->addTransaction(true, address, "CONV_PADDING_ZERO", &zero_bst_);
+    });
+    addBarrier(tensor.active_channels);
 }
 
 void PIMKernel::preloadGemv(NumpyBurstType* operand, unsigned starting_row, unsigned starting_col)

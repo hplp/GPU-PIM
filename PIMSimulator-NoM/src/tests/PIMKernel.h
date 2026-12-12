@@ -34,7 +34,9 @@ struct ConvTensor
 {
     unsigned depth, height, width;
     unsigned begin_row, end_row, active_channels;
+    unsigned storage_height; // Logical height above; physical spatial allocation here.
     size_t burstCount() const { return size_t(depth / 16) * height * width; }
+    size_t storageBurstCount() const { return size_t(depth / 16) * storage_height * width; }
 };
 
 struct ConvLayerResult
@@ -54,6 +56,7 @@ struct PoolTensor
     unsigned height() const { return input_layout.height / 2; }
     unsigned width() const { return input_layout.width / 2; }
     size_t burstCount() const { return input_layout.burstCount() / 4; }
+    size_t storageBurstCount() const { return input_layout.storageBurstCount() / 4; }
 };
 
 // Sequential Conv+ReLU stages followed by terminal max pooling. Metadata only;
@@ -175,8 +178,10 @@ class PIMKernel
     void adderTree(BurstType* result, int output_dim, int numTile, int step, fp16* temp);
 
   private:
+    // Visit storage interiors; SIZE_MAX denotes a storage-only padding burst.
     void visitConvLayout(const ConvTensor& tensor,
                           const std::function<void(uint64_t, size_t)>& visit);
+    void clearConvPadding(const ConvTensor& tensor);
     struct Transfers
     {
         uint64_t read_addr;

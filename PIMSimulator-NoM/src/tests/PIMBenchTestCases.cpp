@@ -90,9 +90,9 @@ TEST(PIMProjectBench, maxpool)
     const auto cycles = kernel->getCycle();
     ASSERT_GT(cycles, 0u);
     RecordProperty("pim_cycles", std::to_string(cycles));
-    RecordProperty("input_vector_reads_derived", std::to_string(input.burstCount()));
-    RecordProperty("output_vector_writes_derived", std::to_string(output.burstCount()));
-    RecordProperty("max_vector_ops_derived", std::to_string(3 * output.burstCount()));
+    RecordProperty("input_vector_reads_derived", std::to_string(input.storageBurstCount()));
+    RecordProperty("output_vector_writes_derived", std::to_string(output.storageBurstCount()));
+    RecordProperty("max_vector_ops_derived", std::to_string(3 * output.storageBurstCount()));
     std::cout << "PIM_PROJECT_MAXPOOL_CYCLES=" << cycles << std::endl;
 }
 
@@ -125,7 +125,7 @@ TEST(PIMProjectBench, vgg_block)
             reads += r; writes += w;
             // Actual host data transfers, separated from control and PIM triggers.
             const auto& tag = entry.first;
-            if (tag == "CONV_INPUT" || tag == "POOL_OUTPUT" || tag == "WRIO_TO_GRF_" ||
+            if (tag == "CONV_INPUT" || tag == "CONV_PADDING_ZERO" || tag == "POOL_OUTPUT" || tag == "WRIO_TO_GRF_" ||
                 tag.find("HALO_FILL_") == 0 || tag.find("ALIGN_PARTIAL_RESULTS_") == 0)
             { data_reads += r; data_writes += w; }
             RecordProperty(phase + "_tag_" + tag + "_read_count", std::to_string(r));
@@ -174,6 +174,8 @@ TEST(PIMProjectBench, vgg_block)
     RecordProperty("input_depth", std::to_string(input.depth));
     RecordProperty("input_height", std::to_string(input.height));
     RecordProperty("input_width", std::to_string(input.width));
+    RecordProperty("storage_height", std::to_string(input.storage_height));
+    RecordProperty("padding_rows", std::to_string(input.storage_height - input.height));
     RecordProperty("output_depth", std::to_string(block.output.depth()));
     RecordProperty("workspace_end_row", std::to_string(block.workspace_end_row));
     std::cout << "VGG_BLOCK_CONVOLUTIONS=" << weights.size()

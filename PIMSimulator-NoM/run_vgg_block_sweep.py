@@ -36,7 +36,7 @@ def report(path, test_name, timing):
             raise ValueError('Rebuild simulator: phased timing schema 2 is required')
         metrics = {key: int(value) for key, value in props.items()
                    if key.endswith(('_cycles', '_read_count', '_write_count'))
-                   or key in ('transaction_bytes', 'timing_schema_version')}
+                   or key in ('transaction_bytes', 'timing_schema_version', 'storage_height', 'padding_rows')}
         if any(value < 0 for value in metrics.values()):
             raise ValueError('Negative timing or traffic metric')
         phases = ('input_write_cycles', 'block_execution_cycles', 'output_read_cycles')
@@ -78,6 +78,7 @@ def main():
     parser.add_argument('--suite', choices=['models', 'synthetic', 'all'], default='all')
     parser.add_argument('--cases', type=Path, help='Custom JSON case list; overrides --suite')
     parser.add_argument('--list', action='store_true')
+    parser.add_argument('--case-id', nargs='+', help='Run only these case IDs from the selected suite/manifest')
     parser.add_argument('--no-build', action='store_true')
     parser.add_argument('--sim', type=Path, default=ROOT / 'sim')
     parser.add_argument('--output-dir', type=Path)
@@ -86,6 +87,11 @@ def main():
     parser.add_argument('--stop-on-error', action='store_true')
     args = parser.parse_args()
     cases, coverage = load_cases(args.cases, args.suite)
+    if args.case_id:
+        unknown = set(args.case_id) - {case['id'] for case in cases}
+        if unknown:
+            parser.error(f'Unknown case IDs: {sorted(unknown)}')
+        cases = [case for case in cases if case['id'] in args.case_id]
     verified = set()
     if args.functional_summary:
         verified = {identity(r) for r in json.loads(args.functional_summary.read_text())
@@ -169,6 +175,9 @@ def main():
                     parsed = report(xml, 'vgg_block', timing)
                     if timing:
                         metrics = parsed
+                        for key in ('storage_height', 'padding_rows'):
+                            if key not in metrics or metrics[key] != geometry[key]:
+                                raise ValueError(f'Rebuild simulator: {key} disagrees with padded placement')
                         cycles = metrics['block_execution_cycles']
                 except (ValueError, OSError, ET.ParseError, AttributeError, KeyError) as error:
                     print(f'Invalid report: {error}', file=sys.stderr)

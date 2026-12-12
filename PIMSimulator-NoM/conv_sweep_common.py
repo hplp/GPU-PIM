@@ -23,14 +23,15 @@ def placement(case):
     if (min(case) <= 0 or channels & (channels - 1) or depth % 64 or
             outputs % 64 or height % 2 or width % 28):
         raise ValueError(f'Unsupported convolution case: {case}')
-    for rows in range(2, height + 1, 2):
-        if height % rows:
+    storage_height = 32 if height == 28 and width == 28 else height
+    for rows in range(2, storage_height + 1, 2):
+        if storage_height % rows:
             continue
-        pims = (width // 14) * (height // rows)
+        pims = (width // 14) * (storage_height // rows)
         active, remainder = divmod(pims, 8)
         if not remainder and 0 < active <= channels and active % (width // 28) == 0:
             # Match the kernel's default base-zero allocation plus partials.
-            if rows * (depth // 64 + 4 * (outputs // 64)) > 0x27ff:
+            if rows * (depth // 64 + 4 * (outputs // 64)) > 8192:
                 raise ValueError(f'Convolution scratch exceeds available rows: {case}')
             return rows, active
     raise ValueError(f'No even-row placement for case: {case}')

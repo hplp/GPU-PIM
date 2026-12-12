@@ -24,7 +24,10 @@ def plan(case):
         raise ValueError('Block workspace overlaps reserved row bit 13')
     if channels > 64 or 64 % channels:
         raise ValueError('Configured channels must be a power-of-two divisor of 64')
-    return dict(rows_per_pim=rows, active_channels=active, workspace_end_row=extent,
+    storage_height = 32 if height == 28 and width == 28 else height
+    return dict(storage_height=storage_height, padding_rows=storage_height-height,
+                executed_convolution_macs=storage_height * width * 9 * sum(a*b for a,b in zip(sequence, sequence[1:])),
+                rows_per_pim=rows, active_channels=active, workspace_end_row=extent,
                 replicas_on_64_channels=64 // channels,
                 channel_utilization=active / channels,
                 convolution_macs=height * width * 9 * sum(a*b for a,b in zip(sequence, sequence[1:])),

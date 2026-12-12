@@ -791,6 +791,110 @@ TEST(PIMVggBlock, ThreeAndFourConvolutionsWithChannelChanges)
 }
 #endif
 
+#ifndef NO_STORAGE
+TEST(PIMVggBlock, Padded28BoundaryIsolationAcrossDepths)
+{
+    for (unsigned layers : {2u, 3u, 4u})
+    {
+        PIMTestConfig config;
+        config.system_file = "system_hbm_1ch.ini";
+        config.memory_mb = 512;
+        auto memory = makeTestMemory(config);
+        memory->enableRequestCounting();
+        auto kernel = makeTestKernel(memory);
+        auto data = makeBlockTestActivation(64, 28, 28);
+        auto poison = makeBlockTestActivation(64, 32, 28);
+        for (auto& burst : poison.bData) burst.set(fp16(31));
+        kernel->loadConvTensor(poison, 11);
+        kernel->runPIM();
+        const auto input = kernel->loadConvTensor(data, 11);
+        EXPECT_EQ(input.height, 28u);
+        EXPECT_EQ(input.storage_height, 32u);
+        EXPECT_EQ(input.end_row - input.begin_row, 8u);
+        vector<NumpyBurstType> weights, references;
+        auto reference = data;
+        uint64_t zero_writes = 0;
+        unsigned depth = 64;
+        for (unsigned stage = 0; stage < layers; ++stage)
+        {
+            const unsigned outputs = stage % 2 ? 64 : 128;
+            auto weight = makeBlockTestWeights(depth, outputs, true);
+            for (auto& burst : weight.bData) burst.set(fp16(0));
+            auto next = makeBlockTestActivation(outputs, 28, 28);
+            const int offset = stage % 2 ? 1 : -1;
+            for (unsigned c = 0; c < outputs; ++c)
+            {
+                const unsigned ic = (c + 17) % depth;
+                weight.getBurst(c, ic / 16, offset + 1, offset + 1).fp16Data_[ic % 16] = fp16(1);
+                for (unsigned y = 0; y < 28; ++y)
+                    for (unsigned x = 0; x < 28; ++x)
+                    {
+                        const int yy = int(y) + offset, xx = int(x) + offset;
+                        const float value = yy >= 0 && yy < 28 && xx >= 0 && xx < 28 ?
+                            float(reference.getBurst(ic / 16, yy, xx).fp16Data_[ic % 16]) : 0;
+                        next.getBurst(c / 16, y, x).fp16Data_[c % 16] = fp16(std::max(0.0f, value));
+                    }
+            }
+            zero_writes += size_t(depth / 16) * 4 * 28;
+            depth = outputs;
+            weights.push_back(std::move(weight));
+            references.push_back(next);
+            reference = std::move(next);
+        }
+        const auto pooled = referencePool(reference);
+        const auto block = kernel->executeVggBlock(weights, input);
+        vector<BurstType> actual(block.output.burstCount());
+        kernel->readMaxPool(block.output, actual.data());
+        vector<vector<BurstType>> checkpoints(layers);
+        for (unsigned stage = 0; stage < layers; ++stage)
+        {
+            checkpoints[stage].resize(block.conv_outputs[stage].burstCount());
+            kernel->readConvTensor(block.conv_outputs[stage], checkpoints[stage].data());
+        }
+        kernel->runPIM();
+        EXPECT_EQ(block.output.height(), 14u);
+        EXPECT_EQ(block.output.width(), 14u);
+        EXPECT_EQ(memory->getRequestCounts().at("CONV_PADDING_ZERO").writes, zero_writes);
+        for (unsigned stage = 0; stage < layers; ++stage)
+            for (size_t i = 0; i < checkpoints[stage].size(); ++i)
+                for (unsigned lane = 0; lane < 16; ++lane)
+                    ASSERT_EQ(checkpoints[stage][i].u16Data_[lane], references[stage].bData[i].u16Data_[lane])
+                        << "layers=" << layers << " stage=" << stage << " burst=" << i;
+        for (size_t i = 0; i < actual.size(); ++i)
+            for (unsigned lane = 0; lane < 16; ++lane)
+                ASSERT_EQ(actual[i].u16Data_[lane], pooled[i].u16Data_[lane]);
+    }
+}
+#endif
+
+TEST(PIMVggBlock, CanonicalBlock4Plans)
+{
+    PIMTestConfig config;
+    config.system_file = "system_hbm_1ch.ini";
+    config.memory_mb = 512;
+    auto memory = makeTestMemory(config);
+    auto kernel = makeTestKernel(memory);
+    for (unsigned layers : {2u, 3u, 4u})
+    {
+        VGGBlockConfig shape;
+        shape.height = shape.width = 28;
+        shape.channels = vector<unsigned>(layers + 1, 512);
+        shape.channels[0] = 256;
+        const auto weights = vggWeightMetadata(shape);
+        const auto input = kernel->describeConvTensor(256, 28, 28);
+        const auto block = kernel->describeVggBlock(weights, input);
+        EXPECT_EQ(block.conv_outputs.size(), layers);
+        EXPECT_EQ(input.storage_height, 32u);
+        EXPECT_EQ(input.active_channels, 1u);
+        EXPECT_EQ(block.output.depth(), 512u);
+        EXPECT_EQ(block.output.height(), 14u);
+        EXPECT_EQ(block.output.width(), 14u);
+        EXPECT_EQ(block.workspace_end_row, 352u + 64u * (layers - 2));
+    }
+    EXPECT_EQ(kernel->getCycle(), 0u);
+    EXPECT_EQ(memory->hasPendingTransactions(), 0);
+}
+
 TEST(PIMTraffic, CountsAcceptedRequestsAcrossAllOverloads)
 {
     PIMTestConfig config;

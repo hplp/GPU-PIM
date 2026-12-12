@@ -20,15 +20,17 @@ all matching model/block occurrences.
 | VGG13 block 3 | 56 | 128→256→256 | 2 |
 | VGG16 block 3 | 56 | 128→256→256→256 | 2 |
 | VGG19 block 3 | 56 | 128→256→256→256→256 | 2 |
+| VGG13 block 4 | 28 | 256→512→512 | 1 |
+| VGG16 block 4 | 28 | 256→512→512→512 | 1 |
+| VGG19 block 4 | 28 | 256→512→512→512→512 | 1 |
 
 Canonical block 1 is excluded because input depth 3 is unsupported. Its explicitly
 labeled **fake block 1** changes input depth to 64, with two, three or four
 convolutions and terminal pooling. All variants are included in both suites
 and each runs only once in `all`.
 `adapted_from` records the three model associations without marking it as an
-exact canonical shape. Block 4 at 28x28
-cannot form the required complete even-row channel stripes, and block 5 at
-14x14 fails the width constraint. `model_coverage.json` lists all 15 model/block
+exact canonical shape. Block 4 at 28x28 uses the storage-padding path below.
+Block 5 at 14x14 still fails the width constraint. `model_coverage.json` lists all 15 model/block
 occurrences, support reasons, and the adapted block-1 replacement.
 
 Block 2 is identical in all three networks: 64→128→128 at 112x112,
@@ -51,7 +53,7 @@ convolutions with these constant-depth settings:
 
 This isolates the effect of block depth within each spatial/channel setting.
 The 448x448 cases are explicitly synthetic and have no canonical model association.
-There are 18 distinct workloads in `all`: four canonical shapes, five fake
+There are 21 distinct workloads in `all`: seven canonical shapes, five fake
 block variants, and nine other synthetic cases. The synthetic suite has
 fourteen workloads: the twelve constant-depth cases above plus the two
 fake block 2 variants. Its 224x224 cases use the fake block 1 labels.
@@ -66,6 +68,31 @@ must not be relabeled as results for these smaller groups: control overhead
 can change. Rerun performance in a new output directory. Matching functional
 summaries must also use the new channel counts; case identity includes channels.
 Custom manifests retain the channel counts explicitly supplied by the user.
+
+### Logical 28x28 block 4 with storage padding
+
+Block 4 keeps the logical shape at 28x28 while allocating 32x28 spatial
+storage, using one configured/active channel and eight rows per PIM. Each
+convolution uses the existing 32x28 execution schedule. Before every convolution,
+the four storage-only rows are zeroed through normal host writes so generated
+values outside the logical boundary cannot leak into the next convolution.
+No intermediate host activation download/reload or separate convolution
+implementation is introduced. This padded path is non-NoM only.
+
+The existing pooling kernel processes physical row pairs; extra pooled rows
+are discarded during readback. The returned logical output is always
+512x14x14 for canonical block 4, not 512x16x14. Only logical input/output data
+is uploaded/read back. Padding-zero writes are included in block execution
+cycles and host data-write counts under the `CONV_PADDING_ZERO` tag.
+
+`storage_height=32` and `padding_rows=4` describe the allocation.
+`convolution_macs` counts logical dense MACs, while
+`executed_convolution_macs` includes work on the storage rows (32/28 as much
+convolution work). Kernel setup, padding writes and physical pooling are
+included in timing; no ideal padding-free latency is substituted. The ideal
+replica factor is 64, with the same unmodeled concurrent host-bandwidth limits
+as the other replica estimates. Feeding pooled output into block 5 remains
+future work; this change does not add 14x14 convolution support.
 
 ## Commands
 
@@ -92,11 +119,29 @@ The simulator's test guards reject using the wrong storage mode even with
 `--no-build`. Performance cases without `--functional-summary` are allowed,
 but labeled `not_checked`; use the validated workflow for report results.
 
-Use `--suite models` for the four distinct supported model shapes plus the five
+Use `--suite models` for the seven distinct supported model shapes plus the five
 fake block variants, or `--suite synthetic` for the fourteen synthetic/adapted cases. Functional sweeps create
 full per-stage NumPy reference files and can take substantial time and disk
 space; performance sweeps need no activation/weight `.npy` files. Every case
 runs sequentially; no full sweep was launched during script development.
+
+Run just the new block-4 cases (same selection works in functional mode):
+
+```bash
+python3 run_vgg_block_sweep.py --mode performance --suite models \
+  --case-id model_b4_n2 model_b4_n3 model_b4_n4 \
+  --output-dir logs/vgg_block4_performance --stop-on-error
+```
+
+For one default-depth correctness check, generate actual block-4 references:
+
+```bash
+python3 data/vgg/gen_vgg_block.py --channels 256 512 512 \
+  --height 28 --width 28 --directory data/vgg/block4
+scons NO_STORAGE=0 NO_LIBRARY=1
+env -u PIM_CONV_NOM PIM_SYSTEM_CONFIG=system_hbm_1ch.ini \
+  PIM_VGG_DATA_DIR=data/vgg/block4 ./sim --gtest_filter=PIMKernelFixture.vgg_block
+```
 
 An output directory must be new. Results are checkpointed after each case;
 `--stop-on-error` stops at the first failure. Re-run a selected subset in a new
@@ -173,7 +218,7 @@ Each of `input`, `block`, `output`, and `total` has these counter suffixes:
   DRAM ACT/PRE/refresh commands and internal per-bank PIM operations are excluded.
 - `_host_data_read_count` and `_host_data_write_count`: the data-transfer
   subset, identified by existing operation tags: `CONV_INPUT`, `POOL_OUTPUT`,
-  `HALO_FILL_*`, `ALIGN_PARTIAL_RESULTS_*`, and `WRIO_TO_GRF_`. These include
+  `CONV_PADDING_ZERO`, `HALO_FILL_*`, `ALIGN_PARTIAL_RESULTS_*`, and `WRIO_TO_GRF_`. These include
   host-mediated rearrangement reads/writes, boundary-zero writes, and repeated
   weight streaming into PIM registers. Control programming and PIM computation
   triggers are excluded from this subset.
@@ -189,6 +234,19 @@ readbacks are part of performance timing or counts.
 
 The sweep requires timing schema 2 and checks phase cycle/count sums. Rebuild
 an older simulator rather than mixing old block-only output with these results.
+
+Padded-path validation passed exact boundary-isolation tests for two, three
+and four convolutions with channel changes, nonzero base placement, and
+deliberately nonzero storage beyond the logical input. Dense 64→64→64 at
+28x28 also passed the independent per-stage reference checks and exact pooling;
+its maximum error was 0.001221. The matching one-channel performance smoke
+measured 8,612 input-write cycles, 2,882,268 block cycles and 1,679 output-read
+cycles (2,892,559 total), including 896 padding-zero writes. Logical upload
+and readback were 3,136 writes and 784 reads. These are reduced-depth smoke
+results, not canonical 256→512 block-4 timings. Canonical two/three/four-layer
+plans passed allocation checks, signed standalone pooling at 28x28 passed,
+and the ten-test existing convolution/pooling/block regression bundle passed.
+The full canonical block-4 simulation sweep has not been run here.
 
 The schema-2 end-to-end smoke test (64→64→64, 8x28, one configured channel,
 input row 0) passed functional validation and measured 2,204 input-write cycles,

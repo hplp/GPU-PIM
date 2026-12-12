@@ -12,12 +12,20 @@ struct ConvPlacement
     unsigned active_channels;
 };
 
+// Storage padding only: the public tensor remains logically 28x28.
+inline unsigned convStorageHeight(unsigned height, unsigned width)
+{
+    return height == 28 && width == 28 ? 32 : height;
+}
+
 inline ConvPlacement getConvPlacement(unsigned height, unsigned width,
                                       unsigned channels, unsigned pims_per_channel)
 {
     if (!height || height % 2 || !width || width % 28 ||
         !channels || !pims_per_channel)
         throw std::invalid_argument("CONV placement requires even height, width divisible by 28, and positive channel/PIM counts");
+
+    height = convStorageHeight(height, width);
 
     for (unsigned rows = 2; rows <= height; rows += 2)
     {

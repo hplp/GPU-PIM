@@ -16,7 +16,10 @@ Aquabolt-XL is an HBM-based, bank-level Processing-in-Memory (PIM) architecture.
 
 This extension explores **activation-stationary distributed convolution** instead of lowering convolution to GEMM. Activations are partitioned across banks, local PIM arithmetic computes partial results, and a proposed **Network-on-Memory (NoM)** supports exchanges between partitions. The objective is to reduce activation replication, data rearrangement, and intermediate transfers through the memory controller.
 
-The data placement is intended to support consecutive convolution layers with limited rearrangement. This repository currently implements only the single-layer execution path; it does not demonstrate complete CNN block execution.
+The data placement supports consecutive resident convolution layers followed
+by terminal max pooling through the shared VGG block runner. Isolated blocks
+are implemented; pooled-output preparation for chaining entire blocks remains
+future work.
 
 ## Architectural extensions
 
@@ -103,9 +106,12 @@ convolution's active transaction schedule:
 | 224×224 | 64 | 8 | 56 |
 | 112×112 | 8 | 14 | 8 |
 | 56×56 | 2 | 14 | 2 |
+| 28×28 (32×28 storage) | 1 | 8 | 1 |
 
 These counts apply to the supplied depths, which are multiples of 64. Complete
-channel stripes can leave more than one or two channels idle. Spare-channel
+channel stripes can leave more than one or two channels idle. Logical 28×28
+uses 32×28 storage and clears storage-only rows before every convolution;
+padding overhead is included in execution and traffic counts. Spare-channel
 batch scheduling and throughput normalization are not implemented by this change.
 
 ### Reusing kernels across layers
@@ -343,6 +349,12 @@ expansion/reduction is supported between stages within the existing placement
 constraints. Three-channel input and unsupported spatial dimensions remain
 outside scope. Pooled output is still the terminal block layout: feeding another
 block requires the previously deferred pooled-output layout preparation.
+
+Canonical block 4 at 28×28 is supported by storing 32 physical activation rows,
+while keeping all public tensor shapes and references logical. Padding is
+zeroed before each convolution; only the logical 14×14 pooled result is read
+back. The same convolution and pooling kernels execute the padded work, whose
+cycles and traffic are measured. See [block-4 sweep details](VGG_BLOCK_SWEEPS.md#logical-28x28-block-4-with-storage-padding).
 
 ### Reuse and memory lifetime
 
