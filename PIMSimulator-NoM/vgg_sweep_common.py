@@ -36,7 +36,7 @@ def catalog():
     for model, counts in [('VGG13', [2,2,2,2,2]), ('VGG16', [2,2,3,3,3]), ('VGG19', [2,2,4,4,4])]:
         inputs = 3
         for block, (outputs, count, height, channels) in enumerate(zip(
-                [64,128,256,512,512], counts, [224,112,56,28,14], [64,16,4,1,1]), 1):
+                [64,128,256,512,512], counts, [224,112,56,28,14], [64,8,2,1,1]), 1):
             sequence = [inputs] + [outputs]*count
             case = dict(id=f'model_b{block}_n{count}', category='model_shape', channels=channels,
                         height=height, width=height, channel_sequence=sequence)
@@ -57,7 +57,7 @@ def catalog():
                  adapted_from=['VGG13/block1', 'VGG16/block1', 'VGG19/block1'],
                  adaptation=f'Input channels changed from 3 to 64; {count} convolutions')
             for count in [2,3,4]]
-    fake += [dict(id=f'fake_block2_h112_n{count}', category='fake_block2', channels=16,
+    fake += [dict(id=f'fake_block2_h112_n{count}', category='fake_block2', channels=8,
                   height=112, width=112, channel_sequence=[64]+[128]*count, models=[],
                   adapted_from=['VGG13/block2', 'VGG16/block2', 'VGG19/block2'],
                   adaptation=f'Convolution count changed from 2 to {count}; channel transition retained')
@@ -76,7 +76,7 @@ def load_cases(path=None, suite='all'):
         synthetic = [dict(id=f'synthetic_h{height}_d{depth}_n{count}', category='synthetic',
                           channels=channels, height=height, width=height,
                           channel_sequence=[depth]*(count+1), models=[])
-                     for height, depth, channels in [(448,64,64), (224,64,64), (112,128,16), (56,256,4)]
+                     for height, depth, channels in [(448,64,64), (224,64,64), (112,128,8), (56,256,2)]
                      for count in [2,3,4]]
         # Reuse fake block 1 labels for matching constant-depth synthetic cases.
         adapted = {identity(case): case for case in models if case['category'].startswith('fake_')}

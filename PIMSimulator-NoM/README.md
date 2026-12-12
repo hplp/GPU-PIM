@@ -93,15 +93,16 @@ row remain in the same PIM allocation. Unsupported shapes are rejected rather
 than silently truncated. Placement, execution, and output retrieval use the same
 selector (`src/tests/ConvPlacement.h`).
 
-The configured channel count remains unchanged (and can remain a power of two);
-unused channels are excluded from convolution's active transaction schedule:
+The non-NoM Python sweeps configure the smallest power-of-two channel group
+that retains the selected active placement. Unused channels are excluded from
+convolution's active transaction schedule:
 
 | Spatial size | Configured channels | Rows per PIM | Active channels |
 |---|---:|---:|---:|
 | 448×448 | 64 | 28 | 64 |
 | 224×224 | 64 | 8 | 56 |
-| 112×112 | 16 | 14 | 8 |
-| 56×56 | 4 | 14 | 2 |
+| 112×112 | 8 | 14 | 8 |
+| 56×56 | 2 | 14 | 2 |
 
 These counts apply to the supplied depths, which are multiples of 64. Complete
 channel stripes can leave more than one or two channels idle. Spare-channel
@@ -652,7 +653,10 @@ Build the performance executable first, then run on Linux with GNU `sed`:
 env -u PIM_CONV_NOM bash run_conv_pimbench_sweep.sh
 ```
 
-The script runs each configuration twice, without and with NoM:
+This legacy script retains its historical channel counts and runs each
+configuration twice, without and with NoM. For the current non-NoM project
+evaluation, use the Python sweep runners, which use 8 channels at 112×112
+and 2 at 56×56.
 
 | Input depth × height × width | Simulated channels |
 |---|---|

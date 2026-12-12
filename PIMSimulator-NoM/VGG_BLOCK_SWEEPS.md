@@ -14,12 +14,12 @@ all matching model/block occurrences.
 | Fake block 1 (adapted VGG13/16/19) | 224 | 64→64→64 | 64 |
 | Fake block 1, 3 convolutions | 224 | 64→64→64→64 | 64 |
 | Fake block 1, 4 convolutions | 224 | 64→64→64→64→64 | 64 |
-| VGG13/16/19 block 2 | 112 | 64→128→128 | 16 |
-| Fake block 2, 3 convolutions | 112 | 64→128→128→128 | 16 |
-| Fake block 2, 4 convolutions | 112 | 64→128→128→128→128 | 16 |
-| VGG13 block 3 | 56 | 128→256→256 | 4 |
-| VGG16 block 3 | 56 | 128→256→256→256 | 4 |
-| VGG19 block 3 | 56 | 128→256→256→256→256 | 4 |
+| VGG13/16/19 block 2 | 112 | 64→128→128 | 8 |
+| Fake block 2, 3 convolutions | 112 | 64→128→128→128 | 8 |
+| Fake block 2, 4 convolutions | 112 | 64→128→128→128→128 | 8 |
+| VGG13 block 3 | 56 | 128→256→256 | 2 |
+| VGG16 block 3 | 56 | 128→256→256→256 | 2 |
+| VGG19 block 3 | 56 | 128→256→256→256→256 | 2 |
 
 Canonical block 1 is excluded because input depth 3 is unsupported. Its explicitly
 labeled **fake block 1** changes input depth to 64, with two, three or four
@@ -46,8 +46,8 @@ convolutions with these constant-depth settings:
 |---:|---:|---:|
 | 448 | 64 | 64 |
 | 224 | 64 | 64 |
-| 112 | 128 | 16 |
-| 56 | 256 | 4 |
+| 112 | 128 | 8 |
+| 56 | 256 | 2 |
 
 This isolates the effect of block depth within each spatial/channel setting.
 The 448x448 cases are explicitly synthetic and have no canonical model association.
@@ -57,6 +57,15 @@ fourteen workloads: the twelve constant-depth cases above plus the two
 fake block 2 variants. Its 224x224 cases use the fake block 1 labels.
 Model-shaped blocks retain their real channel transitions. All cases include
 terminal pooling. Unsupported shapes are documented rather than resized.
+
+Default channel groups now match the active placement at 112x112 (8/8) and
+56x56 (2/2), giving ideal replica factors of 8 and 32 on 64 channels.
+The 224x224 and 448x448 groups remain 64 channels. The earlier 16/8 and 4/2
+configurations remain valid historical measurements, but their cycle counts
+must not be relabeled as results for these smaller groups: control overhead
+can change. Rerun performance in a new output directory. Matching functional
+summaries must also use the new channel counts; case identity includes channels.
+Custom manifests retain the channel counts explicitly supplied by the user.
 
 ## Commands
 
@@ -101,7 +110,7 @@ Custom JSON lists allow arbitrary supported blocks, including channel changes:
   {
     "id": "custom_depth3",
     "category": "synthetic",
-    "channels": 4,
+    "channels": 2,
     "height": 56,
     "width": 56,
     "channel_sequence": [64, 128, 64, 128]
